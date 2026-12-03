@@ -1,0 +1,601 @@
+#include "github_releases.hpp"
+#include "workspace_extensions.hpp"
+#include "workspace_test_support.hpp"
+
+#include <plugin_runtime/kernel.hpp>
+#include <QCryptographicHash>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QProcess>
+#include <QScopeGuard>
+#include <QTemporaryDir>
+#include <algorithm>
+#include <atomic>
+#include <iostream>
+
+namespace {
+using namespace plugin_runtime;
+using namespace workspace_test;
+
+const QString moduleId = QStringLiteral("org.example.language.fixture");
+const QString repository = QStringLiteral("https://github.com/Example/Language");
+const QString otherRepository = QStringLiteral("https://github.com/Other/Language");
+const QString platformRepository = QStringLiteral("https://github.com/example/Platform");
+const qint64 platformRepositoryId = 4567;
+const QString productId = QStringLiteral("a737a890-efad-457a-9955-47b9a18ded4e");
+const QString workbenchVersion = QStringLiteral("0.3.1");
+const QString currentPlatformNotes = QStringLiteral("## Platform 0.3.1\n\n- Current Workbench changes.");
+const QString candidatePlatformNotes = QStringLiteral("## Platform 0.4.0\n\n- New Workbench changes.");
+const QByteArray installer = "PluginRuntime installer download fixture\n";
+
+QString sha256(const QByteArray& bytes)
+{
+    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+}
+
+QByteArray read(const QString& path)
+{
+    QFile file(path);
+    expect(file.open(QIODevice::ReadOnly), "cannot read testing package or staged download");
+    const auto data = file.readAll();
+    expect(file.error() == QFileDevice::NoError, "could not read all fixture bytes");
+    return data;
+}
+
+void write(const QString& path, const QByteArray& bytes)
+{
+    QFile file(path);
+    expect(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(), "cannot write package fixture");
+}
+
+QByteArray pack(const QStringList& args, const QString& descriptor, const QString& package, QStringList options = {})
+{
+    options << QStringLiteral("-DPACKAGE_JSON=") + descriptor << QStringLiteral("-DOUTPUT=") + package
+            << QStringLiteral("-P") << args[2];
+    QProcess writer;
+    writer.start(args[1], options);
+    expect(writer.waitForFinished(30000), "fixture packaging timed out");
+    if (writer.exitStatus() != QProcess::NormalExit || writer.exitCode() != 0)
+        throw std::runtime_error(writer.readAllStandardError().toStdString());
+    return read(package);
+}
+
+QByteArray languagePackage(const QStringList& args, const QDir& directory, const QString& version, bool withSource = true)
+{
+    const auto descriptor = directory.filePath("language-fixture.json");
+    const auto package = directory.filePath(version + ".pluginpkg");
+    const auto message = QStringLiteral("Language version %1").arg(version);
+    write(directory.filePath("l10n.fixture.json"), QJsonDocument(QJsonObject{{"hello", message}}).toJson());
+    QJsonObject manifest{
+        {"formatVersion", 1}, {"kind", "language"}, {"name", "Fixture language"}, {"publisher", "Test"},
+        {"locale", "fr"}, {"moduleId", moduleId}, {"version", version},
+        {"translations", QJsonArray{QJsonObject{{"id", "org.example.presentation"}, {"path", "l10n.fixture.json"}}}}
+    };
+    if (withSource) manifest.insert("updateSource", QJsonObject{{"repository", repository}, {"repositoryId", 4242}});
+    write(descriptor, QJsonDocument(manifest).toJson());
+    return pack(args, descriptor, package);
+}
+
+struct BundleFixture {
+    extensions::Package current;
+    QString nextVersion;
+    QByteArray archive;
+};
+
+BundleFixture bundledPackage(const QStringList& args, const QDir& directory, const QString& library,
+                             const QString& origin, int repositoryId, bool withMessages)
+{
+    const auto descriptor = directory.filePath("bundled-fixture.json");
+    const auto messages = directory.filePath("messages.en.json");
+    const auto package = directory.filePath("bundled.pluginpkg");
+    write(descriptor, QJsonDocument(QJsonObject{{"formatVersion", 1}, {"kind", "service"},
+        {"name", "Fixture service"}, {"publisher", "Test"},
+        {"updateSource", QJsonObject{{"repository", origin}, {"repositoryId", repositoryId}}}
+    }).toJson());
+    QStringList options{QStringLiteral("-DLIBRARY=") + library,
+        QStringLiteral("-DWORKBENCH_VERSION=") + workbenchVersion, QStringLiteral("-DWORKBENCH_CONTRACT=1")};
+    write(messages, R"({"fixture.hello":"Test service"})");
+    options << QStringLiteral("-DMESSAGES=") + messages;
+    auto bytes = pack(args, descriptor, package, options);
+    auto installed = require(extensions::Catalog::previewBundled(package));
+    if (!withMessages) {
+        options.removeLast();
+        bytes = pack(args, descriptor, package, options);
+    }
+    const auto version = installed.version;
+    installed.version = QStringLiteral("0.0.0");
+    installed.packageHash = QString(64, QLatin1Char('a'));
+    return {std::move(installed), version, std::move(bytes)};
+}
+
+class GitHubFixture {
+public:
+    GitHubFixture(const QByteArray& first, const QByteArray& next, const QByteArray& legacy,
+                  const BundleFixture& bundle, const BundleFixture& parallel, const BundleFixture& incomplete)
+    {
+        addRepository(repository, 4242);
+        const auto v1 = addLanguage(repository, "1.0.0", first, "0.3.0", "1");
+        const auto v2 = addLanguage(repository, "1.1.0", next, "0.3.2", "1");
+        const auto wrong = addLanguage(repository, "1.2.0", next, "0.3.1", "2");
+        const auto legacyRelease = release("v0.9.0", {addAsset(repository, "v0.9.0", "language.pluginpkg", legacy)});
+        addJson(api(repository) + "/releases/tags/v0.9.0", QJsonDocument(legacyRelease));
+        addJson(api(repository) + "/releases", QJsonDocument(QJsonArray{wrong, v2, v1, legacyRelease}));
+
+        addRepository(otherRepository, 4343);
+        const auto foreign = addLanguage(otherRepository, "1.1.0", next, "0.3.2", "1");
+        addJson(api(otherRepository) + "/releases", QJsonDocument(QJsonArray{foreign}));
+
+        addRepository(platformRepository, static_cast<int>(platformRepositoryId));
+        const auto currentTag = QStringLiteral("v") + workbenchVersion;
+        const auto currentPlatform = addPlatform(workbenchVersion, currentPlatformNotes);
+        addJson(api(platformRepository) + "/releases/tags/" + currentTag, QJsonDocument(currentPlatform));
+        addJson(api(platformRepository) + "/releases",
+            QJsonDocument(QJsonArray{addPlatform("0.4.0", candidatePlatformNotes), currentPlatform}));
+
+        for (const auto* fixture : {&bundle, &parallel, &incomplete}) {
+            const auto& origin = fixture->current.updateSource.value();
+            addRepository(origin.repository, static_cast<int>(origin.repositoryId));
+            const auto candidate = addPackage(origin.repository, fixture->nextVersion, "bundled.pluginpkg", fixture->archive,
+                {{"moduleId", fixture->current.moduleId}, {"workbenchVersion", workbenchVersion},
+                 {"workbenchContract", "1"}, {"platform", "windows-x64"}});
+            addJson(api(origin.repository) + "/releases", QJsonDocument(QJsonArray{candidate}));
+        }
+        heldArchive_ = bundle.current.updateSource->repository + "/releases/download/v" + bundle.nextVersion + "/bundled.pluginpkg";
+    }
+
+    github::HttpGet transport()
+    {
+        return [this](const QUrl& url, const QByteArray& accept, qint64, const github::Cancelled& stop,
+                      const github::Receive& receive, const QByteArray&) -> Result<github::HttpResponse> {
+            using Output = Result<github::HttpResponse>;
+            const auto key = url.toString(QUrl::FullyEncoded);
+            const auto path = key.section(QLatin1Char('?'), 0, 0);
+            if (path.startsWith(api(platformRepository), Qt::CaseInsensitive)) ++platformMetadataRequests;
+            const auto response = routes_.constFind(url.host() == QStringLiteral("api.github.com") ? path.toLower() : path);
+            if (response == routes_.cend()) {
+                github::HttpResponse missing;
+                missing.status = 404;
+                return Output::success(missing);
+            }
+            auto bytes = *response;
+            if (key == heldArchive_ && holdBundle) {
+                bundleStarted = true;
+                while (holdBundle && !(stop && stop())) QThread::msleep(1);
+            }
+            if (corruptUpdate && key == repository + "/releases/download/v1.1.0/language.pluginpkg")
+                bytes[0] = static_cast<char>(bytes.at(0) ^ 1);
+            const int chunkSize = accept == "application/octet-stream" ? (bytes.size() + 1) / 2 : bytes.size();
+            for (int offset = 0; offset < bytes.size(); offset += chunkSize) {
+                if (stop && stop()) return Output::failure(makeError(ErrorCode::OperationCancelled, "cancelled fixture"));
+                const auto received = receive(bytes.mid(offset, chunkSize));
+                if (!received.hasValue()) return Output::failure(received.error());
+            }
+            github::HttpResponse ok;
+            ok.status = 200;
+            return Output::success(ok);
+        };
+    }
+
+    std::atomic_bool corruptUpdate{false};
+    std::atomic_bool holdBundle{false};
+    std::atomic_bool bundleStarted{false};
+    std::atomic_int platformMetadataRequests{0};
+
+private:
+    static QString api(const QString& repo)
+    {
+        return QStringLiteral("https://api.github.com/repos/") + repo.mid(QStringLiteral("https://github.com/").size());
+    }
+
+    static QJsonObject release(const QString& tag, const QJsonArray& assets, const QString& markdown = {})
+    {
+        return {{"tag_name", tag}, {"draft", false}, {"prerelease", false}, {"immutable", true},
+                {"body", markdown}, {"assets", assets}};
+    }
+
+    void addJson(const QString& endpoint, const QJsonDocument& json)
+    {
+        routes_.insert(endpoint.toLower(), json.toJson(QJsonDocument::Compact));
+    }
+
+    void addRepository(const QString& repo, int id)
+    {
+        addJson(api(repo), QJsonDocument(QJsonObject{
+            {"id", id}, {"full_name", repo.mid(QStringLiteral("https://github.com/").size())},
+            {"private", false}, {"visibility", "public"}, {"stargazers_count", id + 1}
+        }));
+    }
+
+    QJsonObject addAsset(const QString& repo, const QString& tag, const QString& name, const QByteArray& bytes)
+    {
+        const auto url = repo + "/releases/download/" + tag + '/' + name;
+        routes_.insert(url, bytes);
+        return {{"name", name}, {"state", "uploaded"}, {"size", bytes.size()},
+                {"digest", QStringLiteral("sha256:") + sha256(bytes)}, {"browser_download_url", url}};
+    }
+
+    QJsonObject addLanguage(const QString& repo, const QString& version, const QByteArray& bytes,
+                            const QString& sdkVersion, const QString& contract)
+    {
+        return addPackage(repo, version, "language.pluginpkg", bytes, {{"moduleId", moduleId},
+            {"workbenchVersion", sdkVersion}, {"workbenchContract", contract}, {"platform", "any"}});
+    }
+
+    QJsonObject addPlatform(const QString& version, const QString& notes)
+    {
+        const auto tag = QStringLiteral("v") + version;
+        const QJsonObject manifest{{"schemaVersion", 1}, {"productId", productId}, {"version", version},
+            {"platform", "windows-x64"}, {"kind", "installer"},
+            {"asset", QJsonObject{{"size", installer.size()}, {"sha256", sha256(installer)}}}};
+        auto descriptor = addAsset(platformRepository, tag, "manifest", QJsonDocument(manifest).toJson());
+        descriptor.insert("content_type", QStringLiteral("application/vnd.plugin-runtime.platform-release+json"));
+        return release(tag, {descriptor, addAsset(platformRepository, tag, "distribution", installer)}, notes);
+    }
+
+    QJsonObject addPackage(const QString& repo, const QString& version, const QString& name,
+                           const QByteArray& bytes, QJsonObject descriptor)
+    {
+        const auto tag = QStringLiteral("v") + version;
+        descriptor.insert("schemaVersion", 1);
+        descriptor.insert("version", version);
+        descriptor.insert("asset", QJsonObject{{"name", name}, {"sha256", sha256(bytes)}});
+        const auto value = release(tag, {addAsset(repo, tag, name, bytes), addAsset(repo, tag, "plugin-release.json",
+            QJsonDocument(descriptor).toJson(QJsonDocument::Compact))});
+        addJson(api(repo) + "/releases/tags/" + tag, QJsonDocument(value));
+        return value;
+    }
+
+    QHash<QString, QByteArray> routes_;
+    QString heldArchive_;
+};
+
+class Progress {
+public:
+    ui::ExtensionProgress observer()
+    {
+        return [this](qint64 received, qint64 total) {
+            onOwner_ = onOwner_ && QThread::currentThread() == QCoreApplication::instance()->thread();
+            if (samples_.empty()) initial_ = received;
+            samples_.push_back({received, total});
+        };
+    }
+
+    void verify(qint64 bytes) const
+    {
+        expect(onOwner_ && samples_.size() >= 3 && initial_ == 0 && samples_.back().first == bytes,
+               "worker progress must reach the owner thread from zero through completion");
+        qint64 previous = -1;
+        for (const auto& [received, total] : samples_) {
+            expect(received > previous && total == bytes, "progress must grow monotonically with the advertised total");
+            previous = received;
+        }
+    }
+
+private:
+    bool onOwner_ = true;
+    qint64 initial_ = -1;
+    std::vector<std::pair<qint64, qint64>> samples_;
+};
+
+void verify(const QByteArray& first, const QByteArray& next, const QByteArray& legacy,
+            const BundleFixture& bundle, const BundleFixture& parallel, const BundleFixture& incomplete)
+{
+    GitHubFixture server(first, next, legacy, bundle, parallel, incomplete);
+    auto github = std::make_shared<github::Releases>(server.transport());
+    auto scheduler = std::make_shared<qt::QtScheduler>();
+    auto kernel = std::make_shared<Kernel>(scheduler);
+    auto inputs = std::make_shared<workbench::WorkspaceInputs>();
+    inputs->kernel = kernel;
+    inputs->scheduler = scheduler;
+    inputs->closing = [] { return false; };
+    inputs->selected = [] { return QString{}; };
+    inputs->requested = [] { return Result<QString>::success({}); };
+    inputs->platformVersion = workbenchVersion;
+    inputs->workbenchContract = QStringLiteral("1");
+    inputs->platformReleaseSource = workbench::PlatformReleaseSource{{platformRepository, platformRepositoryId}, productId};
+    inputs->bundled = {bundle.current, parallel.current, incomplete.current};
+    int stages = 0;
+    int restarts = 0;
+    inputs->stageBundledUpdate = [&](const workbench::BundledUpdateSetup& setup) {
+        const auto& expected = setup.moduleId == bundle.current.moduleId ? bundle : parallel;
+        expect(setup.moduleId == expected.current.moduleId && setup.sha256 == sha256(expected.archive) &&
+               setup.installedHash == expected.current.packageHash && setup.source == *expected.current.updateSource &&
+               setup.workbenchVersion == workbenchVersion && setup.workbenchContract == "1" &&
+               read(setup.packagePath) == expected.archive, "confirm must stage the bound built-in archive");
+        ++stages;
+        return Result<void>::success();
+    };
+    inputs->restart = [&] {
+        ++restarts;
+        return Result<void>::success();
+    };
+    QString stagedInstaller;
+    bool rejectPlatformSetup = false;
+    inputs->installPlatformUpdate = [&](const workbench::PlatformUpdateSetup& setup) {
+        expect(setup.version == "0.4.0" && setup.sha256 == sha256(installer) && read(setup.installerPath) == installer &&
+               QFileInfo(setup.installerPath).fileName() == QStringLiteral("installer.exe"),
+               "the install hook must receive the checked private installer");
+        stagedInstaller = setup.installerPath;
+        if (rejectPlatformSetup)
+            return Result<void>::failure(makeError(ErrorCode::ConfigIo, "Fixture could not stage the installer."));
+        return Result<void>::success();
+    };
+
+    auto inputProvider = require(kernel->services().stage({workbench::workspaceInputsKey}, inputs));
+    auto logProvider = require(kernel->services().stage<workbench::DesktopRunLogSink>(
+        {workbench::desktopRunLogSinkKey}, std::make_shared<LogSink>()));
+    require(inputProvider.publish());
+    require(logProvider.publish());
+    const auto contract = workbench::workspaceExtensionsContract();
+    const auto runtime = require(kernel->registerPlugin(contract.id, [github](Context context) {
+        return workbench::activateWorkspaceExtensions(std::move(context), github);
+    }, contract.dependencies, contract.outputs));
+    require(*wait(require(kernel->mount(runtime)).ready()));
+    const auto service = require(kernel->services().find<workbench::ExtensionControlsHandle>({workbench::extensionsService}));
+    auto session = require(kernel->services().find<workbench::WorkspaceExtensionSession>({workbench::workspaceSessionKey}));
+    workbench::ExtensionControlsHandle controls;
+    require(service.withService([&](const auto& handle) { controls = handle; }));
+    const auto installed = [&] {
+        QVector<extensions::Package> items;
+        require(session.withService([&](const auto& active) { items = require(active.installed()); }));
+        return items;
+    };
+    const auto stars = [&](const QString& id) {
+        std::optional<Result<qint64>> count;
+        require(*wait(session.invoke([&](auto& active) {
+            const auto stats = dynamic_cast<workbench::ExtensionRepositoryService*>(&active);
+            expect(stats != nullptr, "repository statistics extend the scoped workspace session");
+            return stats->repositoryStars(id).thenOn(scheduler, [&](const auto& value) { count.emplace(value); });
+        })));
+        expect(count.has_value(), "the scoped invocation delivers repository statistics");
+        return *count;
+    };
+    const auto platformStatus = [&] {
+        workbench::PlatformUpdateStatus status;
+        require(session.withService([&](auto& active) {
+            const auto updates = dynamic_cast<workbench::PlatformUpdateService*>(&active);
+            expect(updates != nullptr, "platform discovery extends the scoped workspace session");
+            status = updates->platformUpdateStatus();
+        }));
+        return status;
+    };
+    expect(!stars(moduleId).hasValue(), "uninstalled repository metadata is not queried through the workspace service");
+    expect(require(stars(bundle.current.moduleId)) == bundle.current.updateSource->repositoryId + 1,
+           "repository statistics use the registered bundled repository");
+
+    const auto releases = require(*wait(controls->findGitHub(repository)));
+    expect(releases.size() == 3 && releases[0].version == "1.1.0" && releases[1].version == "1.0.0",
+           "compatible data-only releases may cross product versions but must retain the Workbench contract");
+
+    require(*wait(controls->checkUpdates()));
+    const auto unchecked = platformStatus();
+    expect(unchecked.supported && !unchecked.checked && !unchecked.checking && !unchecked.candidate &&
+           !controls->availableUpdate({}) && server.platformMetadataRequests.load() == 0,
+           "refreshing plugins does not query or change platform update status");
+    require(*wait(session.invoke([](auto& active) {
+        const auto updates = dynamic_cast<workbench::PlatformUpdateService*>(&active);
+        expect(updates != nullptr, "platform discovery is available from the workspace session");
+        return updates->checkPlatformUpdates();
+    })));
+    const auto checked = platformStatus();
+    expect(checked.checked && !checked.checking && checked.error.isEmpty() &&
+           checked.currentVersion == workbenchVersion && checked.currentMarkdown == currentPlatformNotes &&
+           checked.candidate && checked.candidate->version == "0.4.0" &&
+           checked.candidateMarkdown == candidatePlatformNotes && server.platformMetadataRequests.load() > 0,
+           "explicit platform discovery reads release Markdown for the installed and candidate versions");
+    const auto invalid = controls->availableUpdate(incomplete.current.moduleId);
+    expect(invalid && invalid->version == incomplete.nextVersion, "the malformed archive has valid Release metadata");
+    Progress invalidProgress;
+    expect(!wait(controls->previewGitHub(*invalid, {}, invalidProgress.observer()))->hasValue() && stages == 0,
+           "a built-in archive without English messages must fail before confirmation");
+    invalidProgress.verify(incomplete.archive.size());
+
+    const auto& bundledId = bundle.current.moduleId;
+    const auto candidate = controls->availableUpdate(bundledId);
+    expect(candidate && candidate->version == bundle.nextVersion, "offer the compatible built-in Release");
+    const auto inventory = [&](const QString& id) {
+        const auto items = require(controls->list());
+        const auto item = std::find_if(items.cbegin(), items.cend(), [&](const auto& row) { return row.id == id; });
+        expect(item != items.cend(), "the built-in extension must remain in the inventory");
+        return *item;
+    };
+    const auto hasAction = [](const auto& item, ui::ExtensionAction action) {
+        return std::find(item.actions.cbegin(), item.actions.cend(), action) != item.actions.cend();
+    };
+    expect(hasAction(inventory(bundledId), ui::ExtensionAction::Update), "the built-in update must be selectable");
+    const auto& parallelId = parallel.current.moduleId;
+    const auto parallelCandidate = controls->availableUpdate(parallelId);
+    expect(parallelCandidate && parallelCandidate->version == parallel.nextVersion, "offer the second built-in Release");
+    QString bundleStaging;
+    {
+        Progress bundleProgress;
+        server.holdBundle = true;
+        const auto releaseBundle = qScopeGuard([&] { server.holdBundle = false; });
+        const auto blocked = controls->previewGitHub(*candidate, {}, bundleProgress.observer());
+        QElapsedTimer entered;
+        entered.start();
+        while (!server.bundleStarted) {
+            expect(entered.elapsed() < 5000, "the first built-in download did not start");
+            QThread::msleep(1);
+        }
+        expect(!wait(controls->previewGitHub(*candidate, {}, {}))->hasValue(),
+               "a second request for the same module must not share the first archive");
+        Progress parallelProgress;
+        {
+            const auto reviewed = require(*wait(controls->previewGitHub(*parallelCandidate, {}, parallelProgress.observer())));
+            parallelProgress.verify(parallel.archive.size());
+            expect(reviewed.item.id == parallelId && reviewed.download && !blocked.isReady() && stages == 0,
+                   "a different module finishes its download while the first is in progress");
+            require(*wait(controls->installReviewed(reviewed)));
+        }
+        expect(inventory(parallelId).pending && !inventory(bundledId).pending && stages == 1 && restarts == 0 &&
+               !controls->availableUpdate(parallelId),
+               "one staged module stays pending independently of the in-progress download");
+        server.holdBundle = false;
+        const auto review = require(*wait(blocked));
+        bundleProgress.verify(bundle.archive.size());
+        expect(review.item.builtin && review.item.id == bundledId && review.item.version == bundle.nextVersion &&
+               review.installedVersion == bundle.current.version && review.installedHash == bundle.current.packageHash &&
+               review.download && stages == 1, "review must preserve the current and incoming built-in identities");
+        bundleStaging = review.path;
+        require(*wait(controls->installReviewed(review)));
+    }
+    const auto pending = inventory(bundledId);
+    expect(stages == 2 && !QFileInfo::exists(bundleStaging) && installed().isEmpty() && pending.pending &&
+           pending.version == bundle.current.version && !controls->availableUpdate(bundledId) &&
+           hasAction(pending, ui::ExtensionAction::Restart) && hasAction(inventory(parallelId), ui::ExtensionAction::Restart),
+           "both staged extensions must await the same restart outside the user catalog");
+    require(*wait(controls->apply(ui::ExtensionAction::Restart, bundledId, {}, {})));
+    expect(restarts == 1, "the built-in extension restart must reach the host");
+
+    const auto platform = controls->availableUpdate({});
+    expect(platform && platform->version == "0.4.0" && !controls->installPlatformUpdate().hasValue(),
+           "the platform installer needs a successful preparation");
+    const auto legacyOptions = require(*wait(controls->findGitHub(repository + "/releases/download/v0.9.0/language.pluginpkg")));
+    expect(legacyOptions.size() == 1 && legacyOptions.front().moduleId.isEmpty(),
+           "the exact legacy asset may have no module identity before download");
+    Progress platformProgress;
+    Progress legacyProgress;
+    QString legacyStaging;
+    {
+        const auto reviewingLegacy = controls->previewGitHub(legacyOptions.front(), {}, legacyProgress.observer());
+        const auto preparingPlatform = controls->preparePlatformUpdate({}, platformProgress.observer());
+        const auto review = require(*wait(reviewingLegacy));
+        require(*wait(preparingPlatform));
+        legacyProgress.verify(legacy.size());
+        platformProgress.verify(installer.size());
+        expect(review.item.id == moduleId && review.sha256 == sha256(legacy) && review.download &&
+               review.sourceRepository == repository && review.sourceRepositoryId == 4242 && installed().isEmpty(),
+               "the legacy archive must still pass review independently of platform preparation");
+        legacyStaging = review.path;
+        require(controls->installPlatformUpdate());
+        expect(QFileInfo::exists(legacyStaging) && QFileInfo::exists(stagedInstaller) && legacyStaging != stagedInstaller,
+               "the legacy review and platform installer must hold separate staging leases");
+    }
+    expect(!QFileInfo::exists(legacyStaging) && QFileInfo::exists(stagedInstaller),
+           "releasing the legacy review must retain the staged platform installer");
+    rejectPlatformSetup = true;
+    expect(!controls->installPlatformUpdate().hasValue(), "a host staging failure must reach the caller");
+    const auto rejectedInstaller = stagedInstaller;
+    expect(!QFileInfo::exists(rejectedInstaller), "a rejected handoff must discard its prepared installer");
+    rejectPlatformSetup = false;
+    Progress retryProgress;
+    require(*wait(controls->preparePlatformUpdate({}, retryProgress.observer())));
+    retryProgress.verify(installer.size());
+    require(controls->installPlatformUpdate());
+    expect(stagedInstaller != rejectedInstaller && QFileInfo::exists(stagedInstaller),
+           "a retry must hand the host a freshly downloaded installer");
+
+    Progress firstProgress;
+    QString firstStaging;
+    {
+        const auto review = require(*wait(controls->previewGitHub(releases[1], {}, firstProgress.observer())));
+        firstProgress.verify(first.size());
+        expect(review.item.id == moduleId && review.sha256 == sha256(first) && review.download &&
+               review.sourceRepository == repository && review.sourceRepositoryId == 4242 && review.installedHash.isEmpty(),
+               "GitHub review must bind the actual archive bytes and the approved source");
+        firstStaging = review.path;
+        expect(QFileInfo::exists(firstStaging) && installed().isEmpty(), "download remains staged before confirmation");
+        require(*wait(controls->installReviewed(review)));
+        const auto saved = installed();
+        expect(saved.size() == 1 && saved.front().version == "1.0.0" && saved.front().updateSource &&
+               saved.front().updateSource->repository == repository.toLower() && saved.front().updateSource->repositoryId == 4242 &&
+               saved.front().downloadedFrom == saved.front().updateSource,
+               "first confirmation must persist exact source provenance");
+    }
+    expect(!QFileInfo::exists(firstStaging), "releasing the review must remove the temporary archive");
+    expect(require(stars(moduleId)) == 4243, "repository statistics use the installed package source");
+
+    const auto foreign = require(*wait(controls->findGitHub(otherRepository)));
+    expect(foreign.size() == 1 && !wait(controls->previewGitHub(foreign.front(), {}, {}))->hasValue() &&
+           installed().front().version == "1.0.0", "another repository may not replace the installed module");
+
+    require(*wait(controls->checkUpdates()));
+    const auto update = controls->availableUpdate(moduleId);
+    expect(update && update->version == "1.1.0" && update->repository == repository && update->repositoryId == 4242,
+           "check updates from the recorded source and skip wrong-contract releases");
+    server.corruptUpdate = true;
+    expect(!wait(controls->previewGitHub(*update, {}, {}))->hasValue() && installed().front().version == "1.0.0",
+           "a corrupted response must never become a review or change installed state");
+    server.corruptUpdate = false;
+
+    {
+        Progress updateProgress;
+        const auto review = require(*wait(controls->previewGitHub(*update, {}, updateProgress.observer())));
+        updateProgress.verify(next.size());
+        expect(review.installedVersion == "1.0.0" && review.installedHash == sha256(first) &&
+               review.sha256 == sha256(next), "an update review must bind the installed and incoming revisions");
+        require(*wait(controls->installReviewed(review)));
+        const auto saved = installed();
+        expect(saved.size() == 1 && saved.front().version == "1.1.0" && saved.front().updateSource &&
+               saved.front().updateSource->repository == repository.toLower() && saved.front().updateSource->repositoryId == 4242 &&
+               saved.front().downloadedFrom == saved.front().updateSource,
+               "confirmation replaces the actual package and keeps the approved repository");
+    }
+
+    require(*wait(controls->apply(ui::ExtensionAction::Uninstall, moduleId, {}, sha256(next))));
+    QTemporaryDir localPackage;
+    expect(localPackage.isValid(), "could not create a local legacy install fixture");
+    const auto legacyPath = localPackage.filePath("legacy.pluginpkg");
+    write(legacyPath, legacy);
+    const auto localReview = require(*wait(controls->preview(legacyPath)));
+    require(*wait(controls->installReviewed(localReview)));
+    const auto unsourced = installed();
+    expect(unsourced.size() == 1 && unsourced.front().version == "0.9.0" &&
+           unsourced.front().packageHash == sha256(legacy) && !unsourced.front().updateSource && !unsourced.front().downloadedFrom,
+           "the locally installed legacy language fixture has no recorded update origin");
+    const auto platformRequests = server.platformMetadataRequests.load();
+    require(*wait(controls->checkUpdates()));
+    expect(!controls->availableUpdate(moduleId) && server.platformMetadataRequests.load() == platformRequests,
+           "plugin refresh cannot authorize an unsourced language and does not recheck the platform");
+    expect(!wait(controls->previewGitHub(foreign.front(), {}, {}))->hasValue(),
+           "a package declaring a different repository cannot establish the first approved update source");
+    const auto approvedReview = require(*wait(controls->previewGitHub(releases.front(), {}, {})));
+    expect(approvedReview.installedVersion == "0.9.0" && approvedReview.installedHash == sha256(legacy) &&
+           approvedReview.item.version == "1.1.0" && approvedReview.sha256 == sha256(next) &&
+           approvedReview.sourceRepository == repository && approvedReview.sourceRepositoryId == 4242 &&
+           installed().front().packageHash == sha256(legacy),
+           "manual GitHub review binds the previous language archive and the incoming declared origin before confirmation");
+    require(*wait(controls->installReviewed(approvedReview)));
+    const auto approved = installed();
+    expect(approved.size() == 1 && approved.front().version == "1.1.0" && approved.front().updateSource &&
+           approved.front().updateSource->repository == repository.toLower() && approved.front().updateSource->repositoryId == 4242 &&
+           approved.front().downloadedFrom == approved.front().updateSource,
+           "explicitly confirming the newer package records its approved source");
+
+    expect(require(*wait(kernel->close())).quiescent, "the workspace extension instance must shut down");
+    expect(!QFileInfo::exists(stagedInstaller), "closing the workspace clears its installer lease");
+    require(inputProvider.retire());
+    require(inputProvider.release());
+    require(logProvider.retire());
+    require(logProvider.release());
+    require(scheduler->close());
+}
+
+void run(const QStringList& args)
+{
+    expect(args.size() == 6, "missing SDK package writer or native fixture");
+    auto profile = isolatedProfile(QStringLiteral("PluginRuntimeWorkspaceOnline-"));
+    QTemporaryDir stage;
+    expect(stage.isValid(), "cannot create the package fixture directory");
+    const QDir directory(stage.path());
+    const auto first = languagePackage(args, directory, "1.0.0");
+    const auto next = languagePackage(args, directory, "1.1.0");
+    const auto legacy = languagePackage(args, directory, "0.9.0", false);
+    const auto bundle = bundledPackage(args, directory, args[3], "https://github.com/Example/Bundle", 4848, true);
+    const auto parallel = bundledPackage(args, directory, args[4], "https://github.com/Example/Parallel", 4949, true);
+    const auto incomplete = bundledPackage(args, directory, args[5], "https://github.com/Example/Incomplete", 4747, false);
+    verify(first, next, legacy, bundle, parallel, incomplete);
+    removeProfile(profile);
+}
+}
+
+int main(int argc, char** argv)
+{
+    const QCoreApplication application(argc, argv);
+    try { run(application.arguments()); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return EXIT_FAILURE; }
+}

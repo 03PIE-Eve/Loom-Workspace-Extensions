@@ -1,0 +1,10 @@
+{
+  "formatVersion": 1,
+  "kind": "service",
+  "name": "Workspace Extensions",
+  "publisher": "03pie",
+  "description": "Manages workspace plug-ins and installed extension packages.",
+  "license": "MIT",
+  "repository": "https://github.com/03PIE-Eve/Loom-Workspace-Extensions",
+  "updateSource": {"repository": "https://github.com/03PIE-Eve/Loom-Workspace-Extensions", "repositoryId": 1481657481}
+}
