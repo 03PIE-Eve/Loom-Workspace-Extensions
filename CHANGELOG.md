@@ -1,5 +1,9 @@
 # Workspace Extensions
 
+## 1.0.2
+
+- Let compatible extensions delete their local data and clear their configuration from every managed workspace during manual uninstall.
+
 ## 1.0.1
 
 - Install a verified update for older business packages after confirming the GitHub repository and checking the installed package's provenance.

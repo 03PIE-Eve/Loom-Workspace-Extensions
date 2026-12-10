@@ -93,6 +93,12 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
 
     auto provider = require(kernel->services().stage({workbench::workspaceInputsKey}, inputs));
     require(provider.publish());
+    auto dataUninstall = std::make_shared<workbench::WorkspacePluginDataUninstall>();
+    dataUninstall->canDeleteLocalData = [&](const extensions::Package& current) {
+        return Result<bool>::success(current.moduleId == first.moduleId && current.packageHash == first.packageHash);
+    };
+    auto purgeProvider = require(kernel->services().stage({workbench::workspaceDataUninstallKey}, dataUninstall));
+    require(purgeProvider.publish());
     const auto contract = workbench::workspaceExtensionsContract();
     const auto runtime = require(kernel->registerPlugin(contract.id, [](Context context) {
         return workbench::activateWorkspaceExtensions(std::move(context));
@@ -116,8 +122,15 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
     const auto target = require(loader::parseConfiguration(source));
     const auto path = directory.filePath("current.yaml");
     const auto otherPath = directory.filePath("other.yaml");
+    const auto untrackedPath = directory.filePath("untracked.yaml");
     write(path, QByteArray::fromStdString(source));
     write(otherPath, QByteArray::fromStdString(source));
+    write(untrackedPath, QByteArray::fromStdString(source));
+    {
+        auto otherWorkbench = workbench::WorkspacePurgeRegistry(QDir(extensions::Catalog::defaultRoot()).filePath("uninstall"));
+        require(otherWorkbench.enter());
+        require(otherWorkbench.remember(otherPath));
+    }
     const auto writer = std::make_shared<Writer>(path);
     require(service.withService([&](auto& instance) {
         instance.prepare(target, {});
@@ -231,10 +244,58 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
            require(loader::readConfigurationFile(otherPath)).text == source,
            "reinstalling the exact package must persist one fresh default instance without reviving old settings");
 
+    const auto purge = ExtensionAction::UninstallAndDeleteData;
+    expect(std::find(reinstalled->actions.begin(), reinstalled->actions.end(), purge) != reinstalled->actions.end(),
+           "the compatible provider must offer complete data removal");
+    const auto dataPath = directory.filePath("plugin-data");
+    write(dataPath, "fake private plugin data");
+    int cleanupCalls = 0;
+    bool failCleanup = true;
+    dataUninstall->deleteLocalData = [&](const extensions::Package& current, const QStringList& configurations) {
+        expect(current.moduleId == first.moduleId && current.packageHash == first.packageHash,
+               "cleanup must receive the exact reviewed package identity");
+        expect(require(session->snapshot()).coordinator.running.empty(),
+               "plugin cleanup must wait for workspace instances to stop");
+        expect(configurations.contains(R"({"generation":"fresh"})") &&
+               configurations.contains(R"({"old-disabled":"another-former-setting"})"),
+               "cleanup must receive active and disabled configurations from managed workspaces");
+        ++cleanupCalls;
+        if (failCleanup) return Result<void>::failure(makeError(ErrorCode::ConfigIo, "fixture data is locked"));
+        expect(QFile::remove(dataPath), "fixture plugin data could not be removed");
+        return Result<void>::success();
+    };
+    {
+        auto otherWorkbench = workbench::WorkspacePurgeRegistry(QDir(extensions::Catalog::defaultRoot()).filePath("uninstall"));
+        require(otherWorkbench.enter());
+        expect(!uninstall(first.moduleId, first.packageHash, purge)->hasValue() && cleanupCalls == 0 &&
+               QFileInfo::exists(dataPath), "another workbench must prevent any removal");
+    }
+    expect(!uninstall(first.moduleId, next.packageHash, purge)->hasValue() && cleanupCalls == 0,
+           "stale full uninstall must not invoke plugin cleanup");
+    expect(!uninstall(first.moduleId, first.packageHash, purge)->hasValue() && cleanupCalls == 1 &&
+           require(catalog.installed()).size() == 1 && QFileInfo::exists(dataPath) &&
+           readTarget().normalizedYaml() == fresh.normalizedYaml() &&
+           require(loader::readConfigurationFile(otherPath)).text == source &&
+           require(session->snapshot()).coordinator.running.size() == 1,
+           "cleanup failure must retain the package and restore the in-memory workspace");
+    failCleanup = false;
+    require(*uninstall(first.moduleId, first.packageHash, purge));
+    const auto other = require(loader::parseConfiguration(require(loader::readConfigurationFile(otherPath)).text));
+    expect(cleanupCalls == 2 && !QFileInfo::exists(dataPath) && require(catalog.installed()).isEmpty() &&
+           readTarget().structure().entries().empty() &&
+           other.structure().entries().size() == 1 && other.structure().entries().count("absent") &&
+           require(loader::readConfigurationFile(untrackedPath)).text == source,
+           "complete removal must delete plugin data and all managed references while preserving unrelated data");
+    reinstall();
+    expect(readTarget().structure().entries().at(first.pluginId.toStdString()).config == R"({"generation":"fresh"})",
+           "reinstall after complete removal starts with package defaults");
+
     require(*wait(session->close()));
     expect(require(*wait(kernel->close())).quiescent, "the fixture kernel must shut down");
     require(provider.retire());
     require(provider.release());
+    require(purgeProvider.retire());
+    require(purgeProvider.release());
     require(scheduler->close());
 }
 }

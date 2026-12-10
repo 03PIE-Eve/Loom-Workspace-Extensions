@@ -10,6 +10,8 @@ Open **Extensions** with `Ctrl+Shift+X`. Install from a local `.pluginpkg` file 
 
 Open an installed extension's card to inspect its version and available actions. Use the extension list to enable or disable workspace extensions, manage the desktop and display language, or uninstall a package. The workbench offers a restart when a change requires it.
 
+When the workbench and the extension support complete removal, manual uninstall can also delete the extension's own application data and its references in every managed workspace. Complete removal requires any other Loom windows to be closed. Previously untracked workspace folders become managed when opened with a compatible workbench. Original documents and files you exported are kept.
+
 <!-- plugin_runtime:locale zh-cn -->
 工作区扩展管理工作台的扩展包和已安装版本。
 
@@ -20,3 +22,4 @@ Open an installed extension's card to inspect its version and available actions.
 ## 管理工作区
 
 打开已安装扩展的卡片，查看版本和可用操作。可以在列表中启用或停用工作区扩展、管理桌面和显示语言，也可以卸载扩展包。需要重启才能应用更改时，工作台会显示重启操作。
+当工作台和扩展均支持彻底卸载时，手动卸载可同时删除扩展自己的应用数据，以及所有受管理工作区中的实例配置和启用状态。彻底卸载前须关闭其他 Loom 窗口。旧工作区用支持此功能的工作台打开后才会纳入管理。原始文档和手动导出的文件会保留。
