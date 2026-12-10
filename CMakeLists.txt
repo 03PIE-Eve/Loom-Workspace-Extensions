@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(PluginRuntimeWorkspaceExtensions VERSION 1.0.0 LANGUAGES CXX)
+project(PluginRuntimeWorkspaceExtensions VERSION 1.0.1 LANGUAGES CXX)
 
 if(NOT PROJECT_IS_TOP_LEVEL)
     message(FATAL_ERROR "Build Workspace Extensions independently with the installed PluginRuntime Workbench SDK.")
@@ -49,16 +49,36 @@ if(BUILD_TESTING)
     plugin_runtime_add_qt_ui_plugin(plugin_runtime_catalog_parallel_fixture
         SOURCE "${WorkbenchHost_PRIVATE_INCLUDE_DIR}/../../templates/qt-ui-plugin/plugin.cpp"
         MODULE_ID org.pluginruntime.test.parallel PLUGIN_ID test.parallel MODULE_VERSION 1.1.0)
+    plugin_runtime_add_qt_ui_plugin(plugin_runtime_legacy_business_old
+        SOURCE "${WorkbenchHost_PRIVATE_INCLUDE_DIR}/../../templates/qt-ui-plugin/plugin.cpp"
+        MODULE_ID org.pluginruntime.test.legacy PLUGIN_ID test.legacy MODULE_VERSION 1.0.0)
+    plugin_runtime_add_qt_ui_plugin(plugin_runtime_legacy_business_next
+        SOURCE "${WorkbenchHost_PRIVATE_INCLUDE_DIR}/../../templates/qt-ui-plugin/plugin.cpp"
+        MODULE_ID org.pluginruntime.test.legacy PLUGIN_ID test.legacy MODULE_VERSION 1.1.0)
     add_executable(plugin_runtime_workspace_online_tests tests/workspace_online_test.cpp)
     plugin_runtime_target_defaults(plugin_runtime_workspace_online_tests)
     target_include_directories(plugin_runtime_workspace_online_tests PRIVATE "${extension_contracts}" "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(plugin_runtime_workspace_online_tests PRIVATE plugin_runtime_workspace_extension_runtime PluginRuntime::Qt)
-    add_dependencies(plugin_runtime_workspace_online_tests plugin_runtime_catalog_fixture_next plugin_runtime_catalog_parallel_fixture plugin_runtime_workspace_extensions)
+    add_dependencies(plugin_runtime_workspace_online_tests plugin_runtime_catalog_fixture_next
+        plugin_runtime_catalog_parallel_fixture plugin_runtime_workspace_extensions
+        plugin_runtime_legacy_business_old plugin_runtime_legacy_business_next)
     add_test(NAME extensions.workspace_online COMMAND plugin_runtime_workspace_online_tests
         "${CMAKE_COMMAND}" "${WorkbenchHost_CMAKE_DIR}/WriteExtensionPackage.cmake"
         "$<TARGET_FILE:plugin_runtime_catalog_fixture_next>" "$<TARGET_FILE:plugin_runtime_catalog_parallel_fixture>"
-        "$<TARGET_FILE:plugin_runtime_workspace_extensions>")
+        "$<TARGET_FILE:plugin_runtime_workspace_extensions>"
+        "$<TARGET_FILE:plugin_runtime_legacy_business_old>" "$<TARGET_FILE:plugin_runtime_legacy_business_next>")
     set_tests_properties(extensions.workspace_online PROPERTIES TIMEOUT 45)
+
+    add_executable(plugin_runtime_workspace_uninstall_tests tests/workspace_uninstall_test.cpp)
+    plugin_runtime_target_defaults(plugin_runtime_workspace_uninstall_tests)
+    target_include_directories(plugin_runtime_workspace_uninstall_tests PRIVATE "${extension_contracts}" "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(plugin_runtime_workspace_uninstall_tests PRIVATE plugin_runtime_workspace_extension_runtime
+        WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
+    add_dependencies(plugin_runtime_workspace_uninstall_tests plugin_runtime_catalog_fixture plugin_runtime_catalog_fixture_next)
+    add_test(NAME extensions.workspace_uninstall COMMAND plugin_runtime_workspace_uninstall_tests
+        "${CMAKE_COMMAND}" "${WorkbenchHost_CMAKE_DIR}/WriteExtensionPackage.cmake"
+        "$<TARGET_FILE:plugin_runtime_catalog_fixture>" "$<TARGET_FILE:plugin_runtime_catalog_fixture_next>")
+    set_tests_properties(extensions.workspace_uninstall PROPERTIES TIMEOUT 45)
 
     add_executable(plugin_runtime_configured_desktop_tests tests/configured_desktop_test.cpp)
     plugin_runtime_target_defaults(plugin_runtime_configured_desktop_tests)

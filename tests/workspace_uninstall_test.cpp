@@ -1,0 +1,255 @@
+#include "workspace_extensions.hpp"
+#include "workspace_test_support.hpp"
+#include <plugin_runtime/kernel.hpp>
+#include <plugin_runtime/loader/qt_store.hpp>
+#include <plugin_runtime/loader/session.hpp>
+#include <QFile>
+#include <QProcess>
+#include <QTemporaryDir>
+#include <algorithm>
+#include <iostream>
+#include <utility>
+
+namespace {
+using namespace plugin_runtime;
+using namespace workspace_test;
+using ui::ExtensionAction;
+
+const QString missingId = QStringLiteral("extension/fixture.absent");
+const QString protectedId = QStringLiteral("org.example.protected");
+
+void write(const QString& path, const QByteArray& bytes)
+{
+    QFile file(path);
+    expect(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(), "cannot write fixture");
+}
+
+QString package(const QStringList& args, const QDir& directory, int library)
+{
+    const auto metadata = directory.filePath("fixture.json");
+    write(metadata, R"({"formatVersion":1,"kind":"business","name":"Uninstall fixture","publisher":"Test","defaultConfig":{"generation":"fresh"}})");
+    const auto output = directory.filePath(QStringLiteral("fixture-%1.pluginpkg").arg(library));
+    QProcess cmake;
+    cmake.start(args[1], {"-DLIBRARY=" + args[library], "-DPACKAGE_JSON=" + metadata, "-DOUTPUT=" + output, "-P", args[2]});
+    expect(cmake.waitForFinished(30000), "fixture packaging timed out");
+    if (cmake.exitStatus() != QProcess::NormalExit || cmake.exitCode() != 0)
+        throw std::runtime_error(cmake.readAllStandardError().toStdString());
+    return output;
+}
+
+class Writer final : public loader::IConfigurationWriter {
+public:
+    explicit Writer(const QString& path) : writer_(path) {}
+    Task<loader::ConfigurationFileCommit> commit(std::shared_ptr<const loader::ValidatedCandidate> target,
+                                                loader::ConfigurationFileVersion expected) override
+    {
+        if (std::exchange(fail, false)) {
+            Promise<loader::ConfigurationFileCommit> failed;
+            failed.reject(makeError(ErrorCode::ConfigIo, "fixture rejected workspace save"));
+            return failed.task();
+        }
+        auto task = writer_.commit(std::move(target), std::move(expected));
+        if (auto hook = std::exchange(onWrite, {})) hook();
+        return task;
+    }
+    bool fail = false;
+    std::function<void()> onWrite;
+private:
+    loader::QtConfigurationWriter writer_;
+};
+
+bool offersRemoval(const ui::ExtensionItem& item)
+{
+    return std::find(item.actions.begin(), item.actions.end(), ExtensionAction::Uninstall) != item.actions.end();
+}
+
+void verify(const QString& firstPath, const QString& nextPath, const QDir& directory)
+{
+    extensions::Catalog catalog;
+    const auto first = require(extensions::Catalog::preview(firstPath));
+    const auto next = require(extensions::Catalog::preview(nextPath));
+    expect(first.kind == "business" && first.moduleId == next.moduleId && first.pluginId == next.pluginId &&
+           first.packageHash != next.packageHash, "fixture must offer two versions of a business plugin");
+    require(catalog.install(firstPath, first.packageHash));
+
+    const auto scheduler = std::make_shared<qt::QtScheduler>();
+    const auto kernel = std::make_shared<Kernel>(scheduler);
+    auto inputs = std::make_shared<workbench::WorkspaceInputs>();
+    inputs->kernel = kernel;
+    inputs->scheduler = scheduler;
+    inputs->closing = [] { return false; };
+    inputs->selected = [] { return QString{}; };
+    inputs->requested = [] { return Result<QString>::success({}); };
+    inputs->loadQt = [kernel](const extensions::Package& package, extensions::ExtensionSource) {
+        auto runtime = kernel->registerPlugin(package.pluginId.toStdString(), [](Context) { return completedTask(); });
+        if (!runtime.hasValue()) return Result<workbench::LoadedWorkspaceRuntime>::failure(runtime.error());
+        return Result<workbench::LoadedWorkspaceRuntime>::success({std::move(runtime).value(), {}});
+    };
+    extensions::Package protectedPackage;
+    protectedPackage.moduleId = protectedId;
+    protectedPackage.pluginId = "fixture.protected";
+    protectedPackage.kind = "service";
+    inputs->bundled = {protectedPackage};
+
+    auto provider = require(kernel->services().stage({workbench::workspaceInputsKey}, inputs));
+    require(provider.publish());
+    const auto contract = workbench::workspaceExtensionsContract();
+    const auto runtime = require(kernel->registerPlugin(contract.id, [](Context context) {
+        return workbench::activateWorkspaceExtensions(std::move(context));
+    }, contract.dependencies, contract.outputs));
+    require(*wait(require(kernel->mount(runtime)).ready()));
+    const auto service = require(kernel->services().find<workbench::WorkspaceExtensionSession>({workbench::workspaceSessionKey}));
+    std::shared_ptr<ui::ExtensionControls> controls;
+    std::shared_ptr<loader::KernelReconcileDriver> driver;
+
+    // Two installed references and a separate preexisting unresolved extension in one workspace.
+    const auto source = QStringLiteral(
+        "formatVersion: 1\n"
+        "modules:\n"
+        "  %1: {manifest: module.json}\n"
+        "  extension: {manifest: module.json}\n"
+        "plugins:\n"
+        "  - {id: active, plugin: %2, module: %1, config: {old-active: keep-only-in-other-workspace}}\n"
+        "  - {id: off, plugin: %2, module: %1, disabled: true, config: {old-disabled: another-former-setting}}\n"
+        "  - {id: absent, plugin: fixture.absent, module: extension, disabled: true, config: {key: 9007199254740993}}\n")
+        .arg(first.moduleId, first.pluginId).toStdString();
+    const auto target = require(loader::parseConfiguration(source));
+    const auto path = directory.filePath("current.yaml");
+    const auto otherPath = directory.filePath("other.yaml");
+    write(path, QByteArray::fromStdString(source));
+    write(otherPath, QByteArray::fromStdString(source));
+    const auto writer = std::make_shared<Writer>(path);
+    require(service.withService([&](auto& instance) {
+        instance.prepare(target, {});
+        driver = instance.driver();
+        controls = instance.controls();
+    }));
+    const auto session = std::make_shared<loader::ConfigurationSession>(
+        scheduler, driver, writer, require(loader::readConfigurationFile(path)));
+    const auto applied = require(session->apply(require(session->preview(source))));
+    expect(require(*wait(applied.settled)).outcome == loader::PlanOutcome::Applied, "fixture workspace did not start");
+    require(service.withService([&](auto& instance) { instance.bindSession(session); }));
+    expect(require(session->snapshot()).coordinator.running.size() == 1, "active fixture instance is missing");
+
+    const auto uninstall = [&](const QString& id, const QString& digest,
+                               ExtensionAction action = ExtensionAction::UninstallAndRemoveWorkspaceConfig) {
+        return wait(controls->apply(action, id, {}, digest));
+    };
+    const auto find = [&](const QString& id) -> std::optional<ui::ExtensionItem> {
+        const auto rows = require(controls->list());
+        const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& item) { return item.id == id; });
+        return row == rows.end() ? std::nullopt : std::optional<ui::ExtensionItem>{*row};
+    };
+    const auto enabled = find(first.moduleId);
+    const auto genuinelyMissing = find(missingId);
+    expect(enabled && enabled->instances == 2 && !enabled->missing && offersRemoval(*enabled) &&
+           std::find(enabled->actions.begin(), enabled->actions.end(),
+                     ExtensionAction::UninstallAndRemoveWorkspaceConfig) != enabled->actions.end(),
+           "an installed mixed state must offer both uninstall policies");
+    expect(genuinelyMissing && genuinelyMissing->missing && offersRemoval(*genuinelyMissing),
+           "a preexisting missing reference must stay visible with an explicit removal");
+    expect(!uninstall(protectedId, {})->hasValue(), "protected installation must reject removal");
+    expect(!uninstall(first.moduleId, QString(64, QLatin1Char('0')))->hasValue() &&
+           require(loader::readConfigurationFile(path)).text == source, "stale package review changed configuration");
+
+    writer->fail = true;
+    expect(!uninstall(first.moduleId, first.packageHash)->hasValue() &&
+           require(catalog.installed()).front().packageHash == first.packageHash &&
+           require(loader::readConfigurationFile(path)).text == source && find(first.moduleId)->instances == 2 &&
+           require(session->snapshot()).coordinator.running.size() == 1,
+           "a failed workspace save must preserve the package, references and running state");
+
+    writer->onWrite = [&] {
+        const auto repeated = controls->apply(ExtensionAction::UninstallAndRemoveWorkspaceConfig,
+                                               first.moduleId, {}, first.packageHash).tryResult();
+        expect(repeated && !repeated->hasValue(), "a repeated action bypassed the in-progress workspace save");
+        require(catalog.install(nextPath, next.packageHash, first.moduleId, first.packageHash));
+    };
+    expect(!uninstall(first.moduleId, first.packageHash)->hasValue(), "concurrent catalog upgrade must invalidate removal");
+    const auto installed = require(catalog.installed());
+    const auto restored = require(loader::parseConfiguration(require(loader::readConfigurationFile(path)).text));
+    expect(installed.size() == 1 && installed.front().packageHash == next.packageHash &&
+           restored.structure().entries().count("active") && restored.structure().entries().count("off") &&
+           require(session->snapshot()).coordinator.running.size() == 1,
+           "catalog CAS failure must restore the saved workspace without replacing the newer package");
+
+    // Return the catalog to the exact version mapped by the fixture before testing its two
+    // uninstall and reinstall sequences in the same process.
+    require(catalog.install(firstPath, first.packageHash, first.moduleId, next.packageHash));
+    const auto reinstall = [&] {
+        const auto review = require(*wait(controls->preview(firstPath)));
+        expect(review.item.id == first.moduleId && review.sha256 == first.packageHash && review.installedHash.isEmpty(),
+               "reinstall must review the same archive against an empty catalog");
+        require(*wait(controls->installReviewed(review)));
+    };
+    const auto readTarget = [&] {
+        return require(loader::parseConfiguration(require(loader::readConfigurationFile(path)).text));
+    };
+
+    require(*uninstall(first.moduleId, first.packageHash, ExtensionAction::Uninstall));
+    const auto kept = readTarget();
+    const auto keptCard = find(first.moduleId);
+    expect(require(catalog.installed()).isEmpty() && keptCard && keptCard->missing && keptCard->instances == 2 &&
+           require(session->snapshot()).coordinator.running.empty() &&
+           kept.structure().entries().at("active").config == R"({"old-active":"keep-only-in-other-workspace"})" &&
+           kept.structure().entries().at("off").config == R"({"old-disabled":"another-former-setting"})" &&
+           require(loader::readConfigurationFile(otherPath)).text == source,
+           "uninstall with configuration retention must stop the package and persist its previous settings");
+    reinstall();
+    const auto preserved = readTarget();
+    expect(preserved.normalizedYaml() == kept.normalizedYaml() &&
+           require(session->snapshot()).coordinator.running.size() == 1 && find(first.moduleId)->instances == 2,
+           "reinstall after keeping configuration must revive the same workspace settings");
+
+    require(*uninstall(first.moduleId, first.packageHash));
+    const auto final = require(loader::parseConfiguration(require(loader::readConfigurationFile(path)).text));
+    expect(require(catalog.installed()).isEmpty() && !find(first.moduleId) &&
+           require(session->snapshot()).coordinator.running.empty() &&
+           !driver->configurationDefinitions()->module(first.pluginId.toStdString()).hasValue() &&
+           final.structure().entries().size() == 1 &&
+           final.structure().entries().at("absent").config.find("9007199254740993") != std::string::npos &&
+           !final.structure().modules().count(first.moduleId.toStdString()) &&
+           require(loader::readConfigurationFile(otherPath)).text == source,
+           "uninstall must remove only this workspace's owned references and release their running instance");
+    expect(find(missingId) && !uninstall(missingId, first.packageHash, ExtensionAction::Uninstall)->hasValue(),
+           "missing references remain visible and a stale package removal cannot delete one");
+    require(*uninstall(missingId, {}, ExtensionAction::Uninstall));
+    const auto cleaned = require(loader::parseConfiguration(require(loader::readConfigurationFile(path)).text));
+    expect(!find(missingId) && cleaned.structure().entries().empty() && cleaned.structure().modules().empty() &&
+           require(loader::readConfigurationFile(otherPath)).text == source,
+           "explicit reference cleanup must persist only in the current workspace");
+
+    reinstall();
+    const auto reinstalled = find(first.moduleId);
+    const auto fresh = readTarget();
+    const auto& entries = fresh.structure().entries();
+    const auto newEntry = entries.find(first.pluginId.toStdString());
+    expect(reinstalled && reinstalled->instances == 1 && !reinstalled->missing &&
+           require(session->snapshot()).coordinator.running.size() == 1 &&
+           entries.size() == 1 && newEntry != entries.end() && !newEntry->second.disabled &&
+           newEntry->second.config == R"({"generation":"fresh"})" && !entries.count("active") && !entries.count("off") &&
+           require(loader::readConfigurationFile(otherPath)).text == source,
+           "reinstalling the exact package must persist one fresh default instance without reviving old settings");
+
+    require(*wait(session->close()));
+    expect(require(*wait(kernel->close())).quiescent, "the fixture kernel must shut down");
+    require(provider.retire());
+    require(provider.release());
+    require(scheduler->close());
+}
+}
+
+int main(int argc, char** argv)
+{
+    const QCoreApplication app(argc, argv);
+    try {
+        const auto args = app.arguments();
+        expect(args.size() == 5, "missing native fixture libraries or package writer");
+        auto profile = isolatedProfile(QStringLiteral("LoomWorkspaceUninstall-"));
+        QTemporaryDir stage;
+        expect(stage.isValid(), "cannot create uninstall fixture directory");
+        const QDir directory(stage.path());
+        verify(package(args, directory, 3), package(args, directory, 4), directory);
+        removeProfile(profile);
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return EXIT_FAILURE; }
+}

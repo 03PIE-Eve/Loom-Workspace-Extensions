@@ -234,9 +234,10 @@ void test(const QStringList& args)
     languagePackages(args, dir);
     remoteSources(args, dir);
     const auto bundled = require(Catalog::previewBundled(args[5]));
+    const auto availableService = require(Catalog::preview(args[5]));
     expect(bundled.kind == "service" && bundled.moduleId == "org.pluginruntime.workspace.extensions" &&
         bundled.pluginId == "plugin_runtime.workspace.extensions" && bundled.sha256.size() == 64 &&
-        Catalog::preview(args[5]).hasValue(), "the package format admits service extensions independently of the profile");
+        availableService.packageHash == bundled.packageHash, "the package format admits service extensions independently of the profile");
     const auto root = dir.filePath("user catalog");
     const auto metadata = dir.filePath("package.json");
     Catalog catalog(root);
@@ -253,6 +254,27 @@ void test(const QStringList& args)
                       "-DCHANGELOG=" + changelog, "-DOUTPUT=" + path, "-P", args[2]}, dir.path());
         return path;
     };
+    {
+        const plugin_runtime::extensions::UpdateSource origin{"https://github.com/extension-test/business", 3002};
+        const QJsonObject fields{{"updateSource", QJsonObject{{"repository", origin.repository}, {"repositoryId", 3002}}}};
+        const auto legacyFile = pack(args[3], "unpinned-business.pluginpkg", "Publisher");
+        const auto candidateFile = pack(args[4], "pinned-business.pluginpkg", "Publisher", {}, fields);
+        const auto wrongPublisherFile = pack(args[4], "different-publisher.pluginpkg", "Other publisher", {}, fields);
+        Catalog migration(dir.filePath("business source migration"));
+        const auto legacy = require(Catalog::preview(legacyFile));
+        const auto candidate = require(Catalog::preview(candidateFile));
+        const auto wrongPublisher = require(Catalog::preview(wrongPublisherFile));
+        require(migration.install(legacyFile, legacy.packageHash));
+        expect(!migration.install(candidateFile, candidate.packageHash, legacy.moduleId, legacy.packageHash, origin).hasValue(),
+               "local business update needs proof of the earlier published package");
+        expect(!migration.install(candidateFile, candidate.packageHash, legacy.moduleId, legacy.packageHash, origin,
+                                  candidate.packageHash).hasValue(), "proof must match the installed archive");
+        expect(!migration.install(wrongPublisherFile, wrongPublisher.packageHash, legacy.moduleId, legacy.packageHash,
+                                  origin, legacy.packageHash).hasValue(), "the candidate cannot change the publisher when acquiring a source");
+        const auto updated = require(migration.install(candidateFile, candidate.packageHash, legacy.moduleId, legacy.packageHash,
+                                                       origin, legacy.packageHash));
+        expect(updated.updateSource == origin && updated.downloadedFrom == origin, "the checked source becomes authoritative");
+    }
     {
         const QJsonObject files{{"localizations", QJsonObject{{"en", "l10n.en.json"}, {"fr", "l10n.fr.json"}}}};
         write(dir.filePath("l10n.en.json"), R"({"greeting":"Hello %1","fallback":"Default only"})");
