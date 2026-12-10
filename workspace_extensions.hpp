@@ -6,6 +6,7 @@
 #include "github_account_service.hpp"
 #include "platform_update_service.hpp"
 #include "workspace_extension_contract.hpp"
+#include "workspace_purge.hpp"
 #include <QTemporaryDir>
 #include <QThreadPool>
 #include <QTimer>
@@ -28,7 +29,8 @@ class WorkspaceExtensions final : public WorkspaceExtensionSession, public ui::L
                                   public std::enable_shared_from_this<WorkspaceExtensions> {
 public:
     WorkspaceExtensions(Context owner, WorkspaceInputs inputs, std::optional<ServiceRef<DesktopRunLogSink>> log,
-                        std::shared_ptr<github::Releases> github);
+                        std::shared_ptr<github::Releases> github,
+                        std::optional<ServiceRef<WorkspacePluginDataUninstall>> dataUninstall);
     ~WorkspaceExtensions() override;
     std::shared_ptr<ui::ExtensionControls> controls() const override { return controls_; }
     Result<QVector<extensions::Package>> installed() const override;
@@ -82,11 +84,16 @@ private:
                                     extensions::ExtensionSource source = extensions::ExtensionSource::InstalledPackage);
     Task<void> updateInstances(const extensions::Package& package, Activation action);
     Task<void> reconcile(const loader::ParsedConfiguration& desired);
-    Task<void> saveAfterReconcile(const loader::AcceptedTarget& accepted);
+    Task<void> saveAfterReconcile(const loader::AcceptedTarget& accepted, bool requireApplied = false);
     Task<void> removeWorkspaceReferences(std::shared_ptr<const loader::ValidatedCandidate> original,
                                          const std::string& plugin, const std::string& alias,
-                                         std::function<Result<void>(WorkspaceExtensions&)> commit = {});
-    Result<void> unregisterWorkspacePackage(const extensions::Package& package, const QString& digest, const std::string& alias);
+                                         std::function<Result<void>(WorkspaceExtensions&)> commit = {},
+                                         bool requireApplied = false);
+    Result<void> unregisterWorkspacePackage(const extensions::Package& package, const QString& digest, const std::string& alias,
+                                            const std::function<Result<void>()>& remove = {});
+    bool canDeleteData(const extensions::Package& package) const;
+    Task<void> uninstallAndDeleteData(const extensions::Package& package, const QString& digest,
+                                     std::shared_ptr<const loader::ValidatedCandidate> desired);
     void writeLog(std::string text, ui::OutputLevel level, ui::OutputDiagnostic diagnostic) const;
     void notifyChanged();
     ui::Localization resolveLocalization(const extensions::Package& package) const;
@@ -95,6 +102,9 @@ private:
     std::optional<ServiceRef<DesktopRunLogSink>> log_;
     std::shared_ptr<loader::ConfigurationSession> session_;
     extensions::Catalog catalog_;
+    WorkspacePurgeRegistry purgeRegistry_;
+    std::optional<ServiceRef<WorkspacePluginDataUninstall>> dataUninstall_;
+    QString workspacePath_;
     std::shared_ptr<loader::KernelReconcileDriver> driver_;
     std::shared_ptr<ui::ExtensionControls> controls_;
     struct Resident {

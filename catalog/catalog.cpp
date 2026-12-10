@@ -2,6 +2,7 @@
  * @brief Atomically publish the desired per-user extensions. Running modules are owned by their hosts.
  */
 #include "package_p.hpp"
+#include "removal.hpp"
 #include "desktop_text.hpp"
 #include <plugin_runtime/module/install.hpp>
 #include <QCryptographicHash>
@@ -197,7 +198,7 @@ Result<Index> load(const QDir& root)
     return Output::success(std::move(index));
 }
 
-Result<void> save(const QDir& root, const Index& index)
+Result<void> prepareSave(QSaveFile& output, const Index& index)
 {
     QJsonArray records;
     for (const auto& p : index.current) {
@@ -218,9 +219,19 @@ Result<void> save(const QDir& root, const Index& index)
         state.insert("retiredLanguages", languages);
     }
     const auto bytes = QJsonDocument(state).toJson(QJsonDocument::Compact);
-    QSaveFile output(root.filePath(indexName));
+    output.setDirectWriteFallback(false);
     if (bytes.size() > maxIndexBytes || !output.open(QIODevice::WriteOnly) ||
-        output.write(bytes) != bytes.size() || !output.commit())
+        output.write(bytes) != bytes.size())
+        return Result<void>::failure(indexError(workspaceText("extensions.cannotAtomicallyPublishTheExtensionCatalog"), ErrorCode::ConfigIo));
+    return Result<void>::success();
+}
+
+Result<void> save(const QDir& root, const Index& index)
+{
+    QSaveFile output(root.filePath(indexName));
+    const auto staged = prepareSave(output, index);
+    if (!staged.hasValue()) return staged;
+    if (!output.commit())
         return Result<void>::failure(indexError(workspaceText("extensions.cannotAtomicallyPublishTheExtensionCatalog"), ErrorCode::ConfigIo));
     return Result<void>::success();
 }
@@ -475,26 +486,47 @@ Result<Package> Catalog::installPackage(const QString& file, const QString& expe
 
 Result<void> Catalog::remove(const QString& moduleId, const QString& expectedPackageHash)
 {
-    const QDir root(root_);
+    return removeInstallation(root_, moduleId, expectedPackageHash);
+}
+
+Result<void> removeInstallation(const QString& rootPath, const QString& moduleId, const QString& expectedPackageHash,
+                                 const std::function<Result<void>()>& deleteData)
+{
+    const auto noInstallation = [&] {
+        return deleteData ? Result<void>::failure(indexError(workspaceText("extensions.extensionIsNoLongerInstalled"),
+                                                            ErrorCode::ConfigConflict)) : Result<void>::success();
+    };
+    const QDir root(rootPath);
     if (!root.isAbsolute()) return Result<void>::failure(indexError(workspaceText("extensions.anAbsoluteExtensionDirectoryIsRequired")));
-    if (!root.exists()) return Result<void>::success();
+    if (!root.exists()) return noInstallation();
     QLockFile lock(root.filePath("catalog.lock"));
     if (!lock.tryLock(writerWaitMs)) return Result<void>::failure(indexError(workspaceText("extensions.extensionCatalogIsBusy"), ErrorCode::ConfigIo));
     auto loaded = load(root);
     if (!loaded.hasValue()) return Result<void>::failure(loaded.error());
     auto index = std::move(loaded).value();
     auto current = index.current.find(moduleId);
-    if (current == index.current.end()) return Result<void>::success();
+    if (current == index.current.end()) return noInstallation();
     if (current->packageHash != expectedPackageHash)
         return Result<void>::failure(indexError(workspaceText("extensions.theInstalledVersionChangedReviewItBefore"),
                                                 ErrorCode::ConfigConflict));
-    // Commit desired membership first. Other workspaces can keep their mapped image until exit.
+    // A mapped image may remain retired until its host exits.
     if (index.selectedLanguage == moduleId) index.selectedLanguage.clear();
     retire(index, *current);
     index.current.erase(current);
-    auto committed = save(root, index);
-    if (committed.hasValue()) collect(root, index);
-    return committed;
+    if (!deleteData) {
+        const auto committed = save(root, index);
+        if (committed.hasValue()) collect(root, index);
+        return committed;
+    }
+    QSaveFile output(root.filePath(indexName));
+    const auto staged = prepareSave(output, index);
+    if (!staged.hasValue()) return staged;
+    const auto cleaned = deleteData();
+    if (!cleaned.hasValue()) return cleaned;
+    if (!output.commit())
+        return Result<void>::failure(indexError(workspaceText("extensions.dataDeletedRemovalNeedsRetry"), ErrorCode::ConfigIo));
+    collect(root, index);
+    return Result<void>::success();
 }
 
 Result<Language> Catalog::selectedLanguage() const

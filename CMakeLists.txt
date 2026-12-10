@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(PluginRuntimeWorkspaceExtensions VERSION 1.0.1 LANGUAGES CXX)
+project(PluginRuntimeWorkspaceExtensions VERSION 1.0.2 LANGUAGES CXX)
 
 if(NOT PROJECT_IS_TOP_LEVEL)
     message(FATAL_ERROR "Build Workspace Extensions independently with the installed PluginRuntime Workbench SDK.")
@@ -13,7 +13,7 @@ if(MSVC AND PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX)
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "${PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX}")
 endif()
 
-find_package(WorkbenchHost 1.0.0 EXACT CONFIG REQUIRED)
+find_package(WorkbenchHost 1.0.1 EXACT CONFIG REQUIRED)
 set(PLUGIN_RUNTIME_SDK_VERSION "${PluginRuntime_VERSION}")
 set(extension_contracts "${WorkbenchHost_PRIVATE_INCLUDE_DIR}")
 include("${WorkbenchHost_CMAKE_DIR}/BundledService.cmake")
@@ -28,11 +28,12 @@ set(extension_messages "${CMAKE_BINARY_DIR}/bin/system/workspace-extensions/mess
 configure_file(i18n/messages.en.json "${extension_messages}" COPYONLY)
 
 add_subdirectory(catalog)
-add_library(plugin_runtime_workspace_extension_runtime STATIC workspace_extensions.cpp github_account.cpp github_releases.cpp)
+add_library(plugin_runtime_workspace_extension_runtime STATIC
+    workspace_extensions.cpp workspace_purge.cpp github_account.cpp github_releases.cpp)
 plugin_runtime_target_defaults(plugin_runtime_workspace_extension_runtime)
 target_include_directories(plugin_runtime_workspace_extension_runtime PRIVATE "${extension_contracts}")
 target_link_libraries(plugin_runtime_workspace_extension_runtime PRIVATE plugin_runtime_extensions WorkbenchHost::ConfigKernel
-    WorkbenchHost::ConfigSession PluginRuntime::Qt)
+    WorkbenchHost::ConfigSession WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
 if(WIN32)
     target_sources(plugin_runtime_workspace_extension_runtime PRIVATE winhttp_exchange.cpp)
     target_link_libraries(plugin_runtime_workspace_extension_runtime PRIVATE winhttp advapi32)

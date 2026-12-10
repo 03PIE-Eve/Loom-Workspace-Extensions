@@ -8,12 +8,14 @@
 #include "package_p.hpp"
 #include "workspace_extensions.hpp"
 #include "startup_result.hpp"
+#include "catalog/removal.hpp"
 #include <plugin_runtime/loader/session.hpp>
 #include <QFileInfo>
 #include <QRunnable>
 #include <QScopedValueRollback>
 #include <QCoreApplication>
 #include <QFile>
+#include <QStandardPaths>
 #include <QVersionNumber>
 #include <algorithm>
 #include <set>
@@ -148,9 +150,13 @@ Task<void> activateWorkspaceExtensions(Context context, std::shared_ptr<github::
     std::optional<ServiceRef<DesktopRunLogSink>> log;
     auto sink = context.consume<DesktopRunLogSink>({desktopRunLogSinkKey});
     if (sink.hasValue()) log.emplace(std::move(sink).value());
+    std::optional<ServiceRef<WorkspacePluginDataUninstall>> dataUninstall;
+    const auto deletion = context.consume<WorkspacePluginDataUninstall>({workspaceDataUninstallKey});
+    if (deletion.hasValue()) dataUninstall.emplace(deletion.value());
     std::shared_ptr<WorkspaceExtensions> extensions;
-    auto read = inputs.value().withService([&](const WorkspaceInputs& values) {
-        extensions = std::make_shared<WorkspaceExtensions>(context, values, std::move(log), std::move(github));
+    const auto read = inputs.value().withService([&](const WorkspaceInputs& values) {
+        extensions = std::make_shared<WorkspaceExtensions>(context, values, std::move(log), std::move(github),
+                                                           std::move(dataUninstall));
     });
     if (!read.hasValue()) return failedTask(read.error());
     auto controls = context.provide({extensionsService}, std::make_shared<ExtensionControlsHandle>(extensions->controls()));
@@ -162,11 +168,15 @@ Task<void> activateWorkspaceExtensions(Context context, std::shared_ptr<github::
 }
 
 WorkspaceExtensions::WorkspaceExtensions(Context owner, WorkspaceInputs inputs, std::optional<ServiceRef<DesktopRunLogSink>> log,
-                                         std::shared_ptr<github::Releases> github)
-    : owner_(owner), inputs_(std::move(inputs)), log_(std::move(log)), controls_(std::make_shared<ui::ExtensionControls>()),
+                                         std::shared_ptr<github::Releases> github,
+                                         std::optional<ServiceRef<WorkspacePluginDataUninstall>> dataUninstall)
+    : owner_(owner), inputs_(std::move(inputs)), log_(std::move(log)),
+      purgeRegistry_(QDir(extensions::Catalog::defaultRoot()).filePath("uninstall")), dataUninstall_(std::move(dataUninstall)),
+      controls_(std::make_shared<ui::ExtensionControls>()),
       github_(std::move(github)),
       githubAccount_(std::make_unique<github::Account>(std::move(inputs_.githubOAuthClientId), [this] { gitHubAccountChanged(); }))
 {
+    if (dataUninstall_) checked(purgeRegistry_.enter());
     requests_.setMaxThreadCount(1);
     transfers_.setMaxThreadCount(3);
     for (const auto& entry : inputs_.defaultExtensions) {
@@ -911,6 +921,26 @@ void WorkspaceExtensions::describeUpdate(ExtensionItem& item) const
 void WorkspaceExtensions::bindSession(std::shared_ptr<loader::ConfigurationSession> session)
 {
     session_ = std::move(session);
+    workspacePath_.clear();
+    if (session_ && dataUninstall_) {
+        const auto snapshot = session_->snapshot();
+        if (snapshot.hasValue() && snapshot.value().store.baseline) {
+            const auto path = QString::fromStdString(snapshot.value().store.baseline->version.path);
+            const QDir appData(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation));
+            const auto defaultPath = appData.filePath("platform-workspace/session.yaml");
+            const auto registered = [&] {
+                if (QFileInfo::exists(defaultPath)) {
+                    const auto baseline = loader::readConfigurationFile(defaultPath);
+                    if (!baseline.hasValue()) return Result<void>::failure(baseline.error());
+                    const auto tracked = purgeRegistry_.remember(QString::fromStdString(baseline.value().version.path));
+                    if (!tracked.hasValue()) return tracked;
+                }
+                return purgeRegistry_.remember(path);
+            }();
+            if (registered.hasValue()) workspacePath_ = path;
+            else writeLog(registered.error().message, ui::OutputLevel::Warning, {{}, "EXTENSION_DATA_SCOPE_UNAVAILABLE"});
+        }
+    }
     selectGitHubIdentity();
     if (session_ && !nextCheck_.isActive()) nextCheck_.start(30000);
     if (session_ && platformUpdate_.supported && !nextPlatformCheck_.isActive()) {
@@ -1168,6 +1198,8 @@ std::vector<ExtensionItem> WorkspaceExtensions::inventory() const
         if (item.instances && workspacePackage(package) &&
             (live == resident_.end() || !live->second.package.packageHash.isEmpty()))
             item.actions.push_back(A::UninstallAndRemoveWorkspaceConfig);
+        if (!item.pending && !item.missing && workspacePackage(package) && canDeleteData(package))
+            item.actions.push_back(A::UninstallAndDeleteData);
         items.push_back(std::move(item));
     }
     // A manifest supplied through --module has no catalog record. Its instance cards still have real
@@ -1241,15 +1273,18 @@ Task<void> WorkspaceExtensions::reconcile(const loader::ParsedConfiguration& des
     return saveAfterReconcile(checked(session_->apply(checked(session_->preview(desired.normalizedYaml())))));
 }
 
-Task<void> WorkspaceExtensions::saveAfterReconcile(const loader::AcceptedTarget& accepted)
+Task<void> WorkspaceExtensions::saveAfterReconcile(const loader::AcceptedTarget& accepted,
+                                                   bool requireApplied)
 {
     Promise<void> reply;
     accepted.settled.thenOn(inputs_.scheduler, [owner = owner_, session = session_, scheduler = inputs_.scheduler,
-                                               reply, revision = accepted.revision](const Result<loader::PlanReport>& plan) {
+                                               reply, requireApplied,
+                                               revision = accepted.revision](const Result<loader::PlanReport>& plan) {
         auto active = owner.identity();
         if (!active.hasValue()) { reply.reject(active.error()); return; }
         if (!plan.hasValue()) { reply.reject(plan.error()); return; }
-        if (plan.value().outcome != loader::PlanOutcome::Applied && plan.value().outcome != loader::PlanOutcome::Pending) {
+        if (plan.value().outcome != loader::PlanOutcome::Applied &&
+            (requireApplied || plan.value().outcome != loader::PlanOutcome::Pending)) {
             reply.reject(plan.value().errors.empty() ? unavailable(workspaceText("extensions.workspaceChangeDidNotFinish")) : plan.value().errors.front());
             return;
         }
@@ -1266,7 +1301,8 @@ Task<void> WorkspaceExtensions::saveAfterReconcile(const loader::AcceptedTarget&
 }
 
 Task<void> WorkspaceExtensions::removeWorkspaceReferences(std::shared_ptr<const loader::ValidatedCandidate> original,
-    const std::string& plugin, const std::string& alias, std::function<Result<void>(WorkspaceExtensions&)> commit)
+    const std::string& plugin, const std::string& alias, std::function<Result<void>(WorkspaceExtensions&)> commit,
+    bool requireApplied)
 {
     const auto& source = original->source();
     const auto& entries = source.structure().entries();
@@ -1282,7 +1318,7 @@ Task<void> WorkspaceExtensions::removeWorkspaceReferences(std::shared_ptr<const 
     Promise<void> reply;
     const auto task = reply.task();
     uninstallTask_ = task;
-    saveAfterReconcile(accepted).thenOn(inputs_.scheduler, [weak = weak_from_this(), workspace, original = std::move(original),
+    saveAfterReconcile(accepted, requireApplied).thenOn(inputs_.scheduler, [weak = weak_from_this(), workspace, original = std::move(original),
                                                           revision = accepted.revision, commit = std::move(commit), reply]
                                                          (const Result<void>& saved) {
         const auto self = weak.lock();
@@ -1320,12 +1356,14 @@ Task<void> WorkspaceExtensions::removeWorkspaceReferences(std::shared_ptr<const 
 }
 
 Result<void> WorkspaceExtensions::unregisterWorkspacePackage(const Package& package, const QString& digest,
-                                                               const std::string& alias)
+                                                               const std::string& alias,
+                                                               const std::function<Result<void>()>& remove)
 {
+    const auto commit = [&] { return remove ? remove() : catalog_.remove(package.moduleId, digest); };
     const auto plugin = package.pluginId.toStdString();
     const auto definitions = driver_->configurationDefinitions();
     const auto module = definitions->module(plugin);
-    if (!module.hasValue()) return catalog_.remove(package.moduleId, digest);
+    if (!module.hasValue()) return commit();
     if (module.value().alias != alias || module.value().manifest != "module.json")
         return Result<void>::failure(unavailable(workspaceText("extensions.workspaceReferenceBelongsToADifferentModule")));
     const auto live = resident_.find(package.moduleId);
@@ -1333,12 +1371,68 @@ Result<void> WorkspaceExtensions::unregisterWorkspacePackage(const Package& pack
         return Result<void>::failure(unavailable(workspaceText("extensions.workspaceChangeDidNotFinish")));
     const auto detached = driver_->setPluginAvailability(plugin, module.value(), {});
     if (!detached.hasValue()) return detached;
-    const auto removed = catalog_.remove(package.moduleId, digest);
+    const auto removed = commit();
     if (!removed.hasValue()) {
         const auto restored = driver_->setPluginAvailability(plugin, module.value(), live->second.definition);
         if (!restored.hasValue()) return restored;
     }
     return removed;
+}
+
+bool WorkspaceExtensions::canDeleteData(const Package& package) const
+{
+    if (!dataUninstall_ || workspacePath_.isEmpty()) return false;
+    bool supported = false;
+    const auto available = dataUninstall_->withService([&](const WorkspacePluginDataUninstall& service) {
+        const auto result = service.canDeleteLocalData(package);
+        supported = result.hasValue() && result.value();
+    });
+    return available.hasValue() && supported;
+}
+
+Task<void> WorkspaceExtensions::uninstallAndDeleteData(const Package& package, const QString& digest,
+    std::shared_ptr<const loader::ValidatedCandidate> desired)
+{
+    const auto live = resident_.find(package.moduleId);
+    if (!desired || !workspacePackage(package) || !canDeleteData(package) ||
+        (live != resident_.end() && !matchesRunningPackage(live->second.package, package)))
+        return failedTask(unavailable(workspaceText("extensions.thisActionIsUnavailableForTheSelected")));
+    if (package.packageHash != digest)
+        return failedTask(unavailable(workspaceText("extensions.theInstalledVersionChangedReviewItBefore")));
+    const auto baseline = checked(session_->snapshot()).store.baseline;
+    if (!baseline)
+        return failedTask(unavailable(workspaceText("extensions.cannotTrackWorkspaceData")));
+    auto plan = std::make_shared<WorkspacePurgeRegistry::Purge>(
+        checked(purgeRegistry_.plan(package, desired->source(), baseline->version)));
+    const auto commit = [package, digest, plan](WorkspaceExtensions& self) {
+        const auto remove = [&] {
+            return extensions::removeInstallation(extensions::Catalog::defaultRoot(), package.moduleId, digest, [&] {
+                const auto changed = plan->applyOffline();
+                if (!changed.hasValue()) return changed;
+                std::optional<Result<void>> deleted;
+                const auto called = self.dataUninstall_->withService([&](const WorkspacePluginDataUninstall& service) {
+                    deleted.emplace(service.deleteLocalData(package, plan->configurations));
+                });
+                return called.hasValue() ? *deleted : called;
+            });
+        };
+        auto removed = plan->currentAlias.empty() ? remove() :
+            self.unregisterWorkspacePackage(package, digest, plan->currentAlias, remove);
+        if (!removed.hasValue()) {
+            const auto restored = plan->restoreOffline();
+            if (!restored.hasValue()) {
+                auto error = removed.error();
+                error.causes.push_back(restored.error());
+                return Result<void>::failure(std::move(error));
+            }
+        }
+        return removed;
+    };
+    if (plan->currentAlias.empty()) {
+        checked(commit(*this));
+        return completedTask();
+    }
+    return removeWorkspaceReferences(std::move(desired), package.pluginId.toStdString(), plan->currentAlias, commit, true);
 }
 
 Task<void> WorkspaceExtensions::updateInstances(const Package& package, Activation action)
@@ -1436,6 +1530,8 @@ Task<void> WorkspaceExtensions::apply(ExtensionAction action, const QString& id,
     }
     if (installationIdentity(inputs_.bundled, it->moduleId, it->pluginId))
         return failedTask(unavailable(workspaceText("extensions.protectedOrMissingExtensionIdentity")));
+    if (action == A::UninstallAndDeleteData)
+        return uninstallAndDeleteData(*it, digest, std::move(desired));
     const auto remove = [&] {
         const bool resetDesktop = it->kind == "desktop" && checked(inputs_.requested()) == id;
         if (resetDesktop) {
