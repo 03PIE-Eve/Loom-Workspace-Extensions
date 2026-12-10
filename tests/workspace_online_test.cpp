@@ -23,6 +23,9 @@ using namespace workspace_test;
 const QString moduleId = QStringLiteral("org.example.language.fixture");
 const QString repository = QStringLiteral("https://github.com/Example/Language");
 const QString otherRepository = QStringLiteral("https://github.com/Other/Language");
+const QString businessModuleId = QStringLiteral("org.pluginruntime.test.legacy");
+const QString businessRepository = QStringLiteral("https://github.com/Example/Business");
+const QString foreignBusinessRepository = QStringLiteral("https://github.com/Other/Business");
 const QString platformRepository = QStringLiteral("https://github.com/example/Platform");
 const qint64 platformRepositoryId = 4567;
 const QString productId = QStringLiteral("a737a890-efad-457a-9955-47b9a18ded4e");
@@ -111,10 +114,33 @@ BundleFixture bundledPackage(const QStringList& args, const QDir& directory, con
     return {std::move(installed), version, std::move(bytes)};
 }
 
+struct BusinessFixture {
+    QByteArray legacy, next, foreign;
+};
+
+BusinessFixture businessPackages(const QStringList& args, const QDir& directory)
+{
+    const auto build = [&](const QString& library, const QString& file, const QString& origin = {}, int originId = 0) {
+        const auto descriptor = directory.filePath(QStringLiteral("business-fixture.json"));
+        QJsonObject package{{"formatVersion", 1}, {"kind", "business"}, {"name", "Business fixture"}, {"publisher", "Test"}};
+        QStringList options{QStringLiteral("-DLIBRARY=") + library};
+        if (!origin.isEmpty()) {
+            package.insert("updateSource", QJsonObject{{"repository", origin}, {"repositoryId", originId}});
+            options << QStringLiteral("-DWORKBENCH_VERSION=") + workbenchVersion << QStringLiteral("-DWORKBENCH_CONTRACT=1");
+        }
+        write(descriptor, QJsonDocument(package).toJson());
+        return pack(args, descriptor, directory.filePath(file), options);
+    };
+    return {build(args[6], QStringLiteral("legacy-business.pluginpkg")),
+            build(args[7], QStringLiteral("next-business.pluginpkg"), businessRepository, 5042),
+            build(args[7], QStringLiteral("foreign-business.pluginpkg"), foreignBusinessRepository, 5043)};
+}
+
 class GitHubFixture {
 public:
     GitHubFixture(const QByteArray& first, const QByteArray& next, const QByteArray& legacy,
-                  const BundleFixture& bundle, const BundleFixture& parallel, const BundleFixture& incomplete)
+                  const BundleFixture& bundle, const BundleFixture& parallel, const BundleFixture& incomplete,
+                  const BusinessFixture& business)
     {
         addRepository(repository, 4242);
         const auto v1 = addLanguage(repository, "1.0.0", first, "0.3.0", "1");
@@ -127,6 +153,20 @@ public:
         addRepository(otherRepository, 4343);
         const auto foreign = addLanguage(otherRepository, "1.1.0", next, "0.3.2", "1");
         addJson(api(otherRepository) + "/releases", QJsonDocument(QJsonArray{foreign}));
+
+        const QJsonObject native{{"moduleId", businessModuleId}, {"workbenchVersion", workbenchVersion},
+                                 {"workbenchContract", "1"}, {"platform", "windows-x64"}};
+        addRepository(businessRepository, 5042);
+        const auto oldBusiness = release("v1.0.0", {addAsset(businessRepository, "v1.0.0", "business.pluginpkg", business.legacy)});
+        addJson(api(businessRepository) + "/releases/tags/v1.0.0", QJsonDocument(oldBusiness));
+        const auto nextBusiness = addPackage(businessRepository, "1.1.0", "business.pluginpkg", business.next, native);
+        addJson(api(businessRepository) + "/releases", QJsonDocument(QJsonArray{nextBusiness, oldBusiness}));
+        addRepository(foreignBusinessRepository, 5043);
+        const auto differentOld = release("v1.0.0", {addAsset(foreignBusinessRepository, "v1.0.0", "business.pluginpkg",
+                                                             QByteArray("Different bytes at the same release tag."))});
+        addJson(api(foreignBusinessRepository) + "/releases/tags/v1.0.0", QJsonDocument(differentOld));
+        const auto foreignBusiness = addPackage(foreignBusinessRepository, "1.1.0", "business.pluginpkg", business.foreign, native);
+        addJson(api(foreignBusinessRepository) + "/releases", QJsonDocument(QJsonArray{foreignBusiness, differentOld}));
 
         addRepository(platformRepository, static_cast<int>(platformRepositoryId));
         const auto currentTag = QStringLiteral("v") + workbenchVersion;
@@ -281,9 +321,10 @@ private:
 };
 
 void verify(const QByteArray& first, const QByteArray& next, const QByteArray& legacy,
-            const BundleFixture& bundle, const BundleFixture& parallel, const BundleFixture& incomplete)
+            const BundleFixture& bundle, const BundleFixture& parallel, const BundleFixture& incomplete,
+            const BusinessFixture& business)
 {
-    GitHubFixture server(first, next, legacy, bundle, parallel, incomplete);
+    GitHubFixture server(first, next, legacy, bundle, parallel, incomplete, business);
     auto github = std::make_shared<github::Releases>(server.transport());
     auto scheduler = std::make_shared<qt::QtScheduler>();
     auto kernel = std::make_shared<Kernel>(scheduler);
@@ -566,6 +607,41 @@ void verify(const QByteArray& first, const QByteArray& next, const QByteArray& l
            approved.front().downloadedFrom == approved.front().updateSource,
            "explicitly confirming the newer package records its approved source");
 
+    require(*wait(controls->apply(ui::ExtensionAction::Uninstall, moduleId, {}, sha256(next))));
+    const auto businessPath = localPackage.filePath("legacy-business.pluginpkg");
+    write(businessPath, business.legacy);
+    require(*wait(controls->installReviewed(require(*wait(controls->preview(businessPath))))));
+    require(*wait(controls->checkUpdates()));
+    expect(!controls->availableUpdate(businessModuleId), "automatic checks cannot attach a new source to a local install");
+    const auto foreignBusiness = require(*wait(controls->findGitHub(foreignBusinessRepository)));
+    expect(!foreignBusiness.empty() && !wait(controls->previewGitHub(foreignBusiness.front(), {}, {}))->hasValue(),
+           "a matching module and version do not authorize a source with different legacy bytes");
+    const auto official = require(*wait(controls->findGitHub(businessRepository)));
+    expect(official.size() == 2 && official[0].version == "1.1.0" && official[1].version == "1.0.0",
+           "find the pinned newer release and the prior archive");
+    const auto businessReview = require(*wait(controls->previewGitHub(official[0], {}, {})));
+    expect(businessReview.installedHash == sha256(business.legacy) && !installed().front().updateSource,
+           "review of the verified release does not mutate the installed package");
+    auto tamperedReview = businessReview;
+    tamperedReview.installedHash = QString(64, QLatin1Char('f'));
+    expect(!wait(controls->installReviewed(tamperedReview))->hasValue(), "review binds the exact installed hash");
+    require(*wait(controls->installReviewed(businessReview)));
+    expect(installed().front().version == "1.1.0" && installed().front().updateSource &&
+           installed().front().updateSource->repositoryId == 5042, "the first verified update pins the repository");
+
+    require(*wait(controls->apply(ui::ExtensionAction::Uninstall, businessModuleId, {}, sha256(business.next))));
+    require(*wait(controls->installReviewed(require(*wait(controls->previewGitHub(official[1], {}, {}))))));
+    expect(!installed().front().updateSource && installed().front().downloadedFrom &&
+           installed().front().downloadedFrom->repositoryId == 5042, "a verified download stores its original repository");
+    require(*wait(controls->checkUpdates()));
+    const auto knownSourceUpdate = controls->availableUpdate(businessModuleId);
+    expect(knownSourceUpdate && knownSourceUpdate->version == "1.1.0" && knownSourceUpdate->repositoryId == 5042,
+           "a source-less business package uses its verified download origin for update discovery");
+    expect(!wait(controls->previewGitHub(foreignBusiness.front(), {}, {}))->hasValue(),
+           "a previously verified download origin cannot be replaced");
+    require(*wait(controls->installReviewed(require(*wait(controls->previewGitHub(*knownSourceUpdate, {}, {}))))));
+    expect(installed().front().updateSource == installed().front().downloadedFrom, "confirmation pins the existing authority");
+
     expect(require(*wait(kernel->close())).quiescent, "the workspace extension instance must shut down");
     expect(!QFileInfo::exists(stagedInstaller), "closing the workspace clears its installer lease");
     require(inputProvider.retire());
@@ -577,7 +653,7 @@ void verify(const QByteArray& first, const QByteArray& next, const QByteArray& l
 
 void run(const QStringList& args)
 {
-    expect(args.size() == 6, "missing SDK package writer or native fixture");
+    expect(args.size() == 8, "missing SDK package writer or native fixture");
     auto profile = isolatedProfile(QStringLiteral("PluginRuntimeWorkspaceOnline-"));
     QTemporaryDir stage;
     expect(stage.isValid(), "cannot create the package fixture directory");
@@ -588,7 +664,7 @@ void run(const QStringList& args)
     const auto bundle = bundledPackage(args, directory, args[3], "https://github.com/Example/Bundle", 4848, true);
     const auto parallel = bundledPackage(args, directory, args[4], "https://github.com/Example/Parallel", 4949, true);
     const auto incomplete = bundledPackage(args, directory, args[5], "https://github.com/Example/Incomplete", 4747, false);
-    verify(first, next, legacy, bundle, parallel, incomplete);
+    verify(first, next, legacy, bundle, parallel, incomplete, businessPackages(args, directory));
     removeProfile(profile);
 }
 }

@@ -354,21 +354,22 @@ Result<QVector<Package>> Catalog::installed(LanguageSelection* requestedLanguage
 
 Result<Package> Catalog::install(const QString& file, const QString& expectedPackageHash, const QString& expectedModuleId,
                                  std::optional<QString> expectedInstalledHash,
-                                 std::optional<UpdateSource> downloadedFrom)
+                                 std::optional<UpdateSource> downloadedFrom, std::optional<QString> verifiedLegacyHash)
 {
     return installPackage(file, expectedPackageHash, expectedModuleId, std::move(expectedInstalledHash),
-                          std::move(downloadedFrom), false);
+                          std::move(downloadedFrom), std::move(verifiedLegacyHash), false);
 }
 
 Result<void> Catalog::installDefault(const QString& file, const QString& sha256)
 {
-    const auto installed = installPackage(file, sha256, {}, {}, {}, true);
+    const auto installed = installPackage(file, sha256, {}, {}, {}, {}, true);
     return installed.hasValue() ? Result<void>::success() : Result<void>::failure(installed.error());
 }
 
 Result<Package> Catalog::installPackage(const QString& file, const QString& expectedPackageHash, const QString& expectedModuleId,
                                         std::optional<QString> expectedInstalledHash,
-                                        std::optional<UpdateSource> downloadedFrom, bool seed)
+                                        std::optional<UpdateSource> downloadedFrom, std::optional<QString> verifiedLegacyHash,
+                                        bool seed)
 {
     using Output = Result<Package>;
     QTemporaryDir staging;
@@ -409,7 +410,10 @@ Result<Package> Catalog::installPackage(const QString& file, const QString& expe
         if (selected != index.current.cend()) {
             const auto origin = selected->updateSource ? selected->updateSource : selected->downloadedFrom;
             const bool sourceNotAuthorized = (origin && origin != downloadedFrom) || p.updateSource != downloadedFrom;
-            const bool unreviewedFirstSource = !selected->updateSource && (p.kind != "language" || !expectedInstalledHash ||
+            const bool attachLegacyBusiness = p.kind == "business" && selected->publisher == p.publisher &&
+                !p.publisher.isEmpty() && (origin || (verifiedLegacyHash && *verifiedLegacyHash == selected->packageHash));
+            const bool unreviewedFirstSource = !selected->updateSource &&
+                ((p.kind != "language" && !attachLegacyBusiness) || !expectedInstalledHash ||
                 selected->kind != p.kind || selected->pluginId != p.pluginId ||
                 QVersionNumber::fromString(p.version) <= QVersionNumber::fromString(selected->version));
             if (sourceNotAuthorized || unreviewedFirstSource)

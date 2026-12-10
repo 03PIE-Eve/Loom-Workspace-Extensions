@@ -55,7 +55,8 @@ private:
     enum class Activation { AfterInstall, Enable, Disable };
     ui::ExtensionItem describe(const extensions::Package& package) const;
     std::vector<ui::ExtensionItem> inventory() const;
-    Result<ui::ExtensionPreview> reviewPackage(const QString& path, const ui::ExtensionRelease* source = nullptr);
+    Result<ui::ExtensionPreview> reviewPackage(const QString& path, const ui::ExtensionRelease* source = nullptr,
+                                               const QString& verifiedLegacyHash = {});
     void configureOnlineControls();
     void selectGitHubIdentity();
     void gitHubAccountChanged();
@@ -66,17 +67,26 @@ private:
     Task<void> preparePlatformUpdate(ui::ExtensionCancellation cancellation, ui::ExtensionProgress progress);
     Task<void> installBundled(const ui::ExtensionPreview& review);
     void describeUpdate(ui::ExtensionItem& item) const;
+    struct LegacyPackage {
+        QString version, hash;
+    };
     Task<QString> download(ui::ExtensionRelease release, std::shared_ptr<QTemporaryDir> staging,
                            const QString& stagedName, qint64 sizeLimit, ui::ExtensionCancellation cancellation,
-                           ui::ExtensionProgress progress);
+                           ui::ExtensionProgress progress, std::optional<LegacyPackage> legacy = std::nullopt);
     void installStateChanged(const QString& id);
     Task<void> apply(ui::ExtensionAction action, const QString& id, const QString& path, const QString& digest,
                      std::optional<QString> expectedInstalledHash,
-                     std::optional<extensions::UpdateSource> downloadedFrom = std::nullopt);
+                     std::optional<extensions::UpdateSource> downloadedFrom = std::nullopt,
+                     std::optional<QString> verifiedLegacyHash = std::nullopt);
     loader::ConfiguredPlugin attach(const extensions::Package& package, const std::string& alias,
                                     extensions::ExtensionSource source = extensions::ExtensionSource::InstalledPackage);
     Task<void> updateInstances(const extensions::Package& package, Activation action);
     Task<void> reconcile(const loader::ParsedConfiguration& desired);
+    Task<void> saveAfterReconcile(const loader::AcceptedTarget& accepted);
+    Task<void> removeWorkspaceReferences(std::shared_ptr<const loader::ValidatedCandidate> original,
+                                         const std::string& plugin, const std::string& alias,
+                                         std::function<Result<void>(WorkspaceExtensions&)> commit = {});
+    Result<void> unregisterWorkspacePackage(const extensions::Package& package, const QString& digest, const std::string& alias);
     void writeLog(std::string text, ui::OutputLevel level, ui::OutputDiagnostic diagnostic) const;
     void notifyChanged();
     ui::Localization resolveLocalization(const extensions::Package& package) const;
@@ -96,6 +106,7 @@ private:
     std::map<QString, Resident> resident_;
     std::vector<std::weak_ptr<std::function<void()>>> observers_;
     bool applying_ = false;
+    std::optional<Task<void>> uninstallTask_;
     struct ActiveDesktop {
         QString moduleId;
         QString hash;
@@ -105,6 +116,12 @@ private:
     std::optional<ActiveDesktop> activeDesktop_;
     extensions::Language activeLanguage_;
     std::map<QString, ui::ExtensionRelease> releases_;
+    struct LegacySourceReview {
+        std::weak_ptr<void> staging;
+        extensions::UpdateSource source;
+        QString installedHash, candidateHash;
+    };
+    std::map<QString, LegacySourceReview> legacySourceReviews_;
     std::map<QString, ui::ExtensionUpdate> downloads_;
     std::map<QString, QString> bundledPending_;
     std::optional<Task<void>> checkTask_;

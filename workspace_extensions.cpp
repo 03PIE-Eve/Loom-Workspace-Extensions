@@ -64,6 +64,13 @@ bool workspacePackage(const Package& package)
     return package.kind == "business" || package.kind == "service" || package.kind == "desktop-layout";
 }
 
+const extensions::UpdateSource* updateAuthority(const Package& package)
+{
+    if (package.updateSource) return &*package.updateSource;
+    if (package.kind == "business" && package.downloadedFrom) return &*package.downloadedFrom;
+    return nullptr;
+}
+
 bool matchesRunningPackage(const Package& current, const Package& candidate)
 {
     return current.sha256 == candidate.sha256 && current.localizationHash == candidate.localizationHash;
@@ -195,16 +202,19 @@ WorkspaceExtensions::WorkspaceExtensions(Context owner, WorkspaceInputs inputs, 
     };
     const auto submit = [this, owner](ExtensionAction action, const QString& id, const QString& path,
                                         const QString& digest, std::optional<QString> expected,
-                                        std::optional<extensions::UpdateSource> origin = std::nullopt) {
+                                        std::optional<extensions::UpdateSource> origin = std::nullopt,
+                                        std::optional<QString> verifiedLegacyHash = std::nullopt) {
         auto active = owner.identity();
         if (!active.hasValue()) return failedTask(active.error());
         const auto instance = shared_from_this();
-        if (applying_) return failedTask(unavailable(workspaceText("extensions.workspaceChangesAreInProgressRetryWhen")));
+        if (applying_ || (uninstallTask_ && !uninstallTask_->isReady()))
+            return failedTask(unavailable(workspaceText("extensions.workspaceChangesAreInProgressRetryWhen")));
         // Source observers run before activation. They can read the draft state here, while
         // a nested action must wait until the outer action has finished its synchronous changes.
         QScopedValueRollback<bool> mutation(applying_, true);
         try {
-            auto task = instance->apply(action, id, path, digest, std::move(expected), std::move(origin));
+            auto task = instance->apply(action, id, path, digest, std::move(expected), std::move(origin),
+                                        std::move(verifiedLegacyHash));
             task.thenOn(inputs_.scheduler, [weak = weak_from_this(), id, owner](const Result<void>& result) {
                 const auto current = weak.lock();
                 if (!current || !owner.identity().hasValue() || current->inputs_.closing()) return;
@@ -233,7 +243,17 @@ WorkspaceExtensions::WorkspaceExtensions(Context owner, WorkspaceInputs inputs, 
         const auto source = review.download
             ? std::optional<extensions::UpdateSource>{{review.sourceRepository, review.sourceRepositoryId}}
             : std::nullopt;
-        return submit(ExtensionAction::Install, review.item.id, review.path, review.sha256, review.installedHash, source);
+        std::optional<QString> verifiedLegacyHash;
+        const auto legacy = legacySourceReviews_.find(review.path);
+        if (legacy != legacySourceReviews_.end() && source) {
+            const auto& proof = legacy->second;
+            if (proof.staging.lock() != review.download || proof.source != *source ||
+                proof.installedHash != review.installedHash || proof.candidateHash != review.sha256)
+                return failedTask(unavailable(workspaceText("github.updateDoesNotMatch")));
+            verifiedLegacyHash = proof.installedHash;
+        }
+        return submit(ExtensionAction::Install, review.item.id, review.path, review.sha256, review.installedHash,
+                      source, std::move(verifiedLegacyHash));
     };
     controls_->outputSources = [this, owner] {
         using Output = Result<std::vector<ui::ExtensionOutputSource>>;
@@ -475,9 +495,9 @@ Task<void> WorkspaceExtensions::checkUpdates()
     };
     Queries queries;
     for (const auto& package : packages.value()) {
-        if (!package.updateSource || installationIdentity(inputs_.bundled, package.moduleId, package.pluginId)) continue;
-        const auto& source = *package.updateSource;
-        queries.emplace(package.moduleId, github::ReleaseQuery{source.repository, package.version, source.repositoryId,
+        const auto* source = updateAuthority(package);
+        if (!source || installationIdentity(inputs_.bundled, package.moduleId, package.pluginId)) continue;
+        queries.emplace(package.moduleId, github::ReleaseQuery{source->repository, package.version, source->repositoryId,
             github::ReleaseKind::Plugin, package.moduleId, inputs_.workbenchContract});
     }
     if (inputs_.stageBundledUpdate) {
@@ -618,14 +638,15 @@ void WorkspaceExtensions::installStateChanged(const QString& id)
         [&id](const auto& package) { return package.moduleId == id; });
     const auto& candidate = release->second;
     const extensions::UpdateSource expected{candidate.repository, candidate.repositoryId};
-    if (current == installed.value().cend() || !current->updateSource || *current->updateSource != expected ||
+    const auto* source = current == installed.value().cend() ? nullptr : updateAuthority(*current);
+    if (!source || *source != expected ||
         QVersionNumber::fromString(current->version) >= QVersionNumber::fromString(candidate.version))
         releases_.erase(release);
 }
 
 Task<QString> WorkspaceExtensions::download(ui::ExtensionRelease release, std::shared_ptr<QTemporaryDir> staging,
                                             const QString& stagedName, qint64 sizeLimit, ui::ExtensionCancellation cancellation,
-                                            ui::ExtensionProgress progress)
+                                            ui::ExtensionProgress progress, std::optional<LegacyPackage> legacy)
 {
     const auto path = staging->filePath(stagedName);
     const auto id = release.moduleId;
@@ -647,10 +668,25 @@ Task<QString> WorkspaceExtensions::download(ui::ExtensionRelease release, std::s
         }, {}});
     };
     return githubJob<QString>(transfers_, stopping_, std::move(cancellation),
-        [client = github_, release = std::move(release), staging = std::move(staging), path, sizeLimit,
+        [client = github_, release = std::move(release), staging = std::move(staging), path, sizeLimit, legacy = std::move(legacy),
          progress = std::move(deliverProgress)]
         (const auto& cancel) {
             if (!staging->isValid()) return Result<QString>::failure(unavailable(workspaceText("github.cannotStageDownload")));
+            if (legacy) {
+                bool found = false;
+                for (const auto& tag : {QLatin1Char('v') + legacy->version, legacy->version}) {
+                    const github::ReleaseQuery query{release.repository + QStringLiteral("/releases/tag/") + tag,
+                        {}, release.repositoryId, github::ReleaseKind::Plugin, release.moduleId};
+                    const auto previous = client->candidates(query, cancel);
+                    if (!previous.hasValue()) return Result<QString>::failure(previous.error());
+                    const auto& assets = previous.value();
+                    found = std::any_of(assets.cbegin(), assets.cend(), [&legacy](const auto& asset) {
+                        return asset.version == legacy->version && asset.sha256 == legacy->hash;
+                    });
+                    if (found) break;
+                }
+                if (!found) return Result<QString>::failure(unavailable(workspaceText("github.updateDoesNotMatch")));
+            }
             const github::ReleaseAsset asset{release.repository, release.version, release.name, release.sha256,
                 release.repositoryId, release.bytes, QUrl::fromEncoded(release.url.toLatin1()),
                 release.moduleId, release.workbenchVersion, release.workbenchContract, release.platform, {}};
@@ -673,6 +709,18 @@ Task<ui::ExtensionPreview> WorkspaceExtensions::previewGitHub(ui::ExtensionRelea
         reply.reject(unavailable(workspaceText("github.packageUnavailable")));
         return reply.task();
     }
+    std::optional<LegacyPackage> legacy;
+    if (!id.isEmpty() && !installationIdentity(inputs_.bundled, id)) {
+        const auto installed = catalog_.installed();
+        if (!installed.hasValue()) {
+            reply.reject(installed.error());
+            return reply.task();
+        }
+        const auto& packages = installed.value();
+        const auto previous = std::find_if(packages.cbegin(), packages.cend(), [&id](const auto& item) { return item.moduleId == id; });
+        if (previous != packages.cend() && previous->kind == "business" && !updateAuthority(*previous))
+            legacy = LegacyPackage{previous->version, previous->packageHash};
+    }
     if (!id.isEmpty()) {
         downloads_.emplace(id, ui::ExtensionUpdate{release.version, 0, release.bytes, true});
         notifyChanged();
@@ -680,9 +728,10 @@ Task<ui::ExtensionPreview> WorkspaceExtensions::previewGitHub(ui::ExtensionRelea
     auto stage = std::make_shared<QTemporaryDir>();
     constexpr qint64 maxPackage = 258 * 1024 * 1024;
     const auto downloadTask = download(release, stage, QStringLiteral("extension.pluginpkg"), maxPackage,
-                                       cancellation, std::move(progress));
+                                       cancellation, std::move(progress), legacy);
     downloadTask.thenOn(inputs_.scheduler, [weak = weak_from_this(), reply, release = std::move(release),
-                                            stage = std::move(stage), cancellation = std::move(cancellation)]
+                                            stage = std::move(stage), cancellation = std::move(cancellation),
+                                            verifiedLegacyHash = legacy ? legacy->hash : QString{}]
         (const Result<QString>& result) {
             const auto self = weak.lock();
             const bool tracked = self && self->downloads_.erase(release.moduleId) > 0;
@@ -694,9 +743,18 @@ Task<ui::ExtensionPreview> WorkspaceExtensions::previewGitHub(ui::ExtensionRelea
             if (!result.hasValue()) reply.reject(result.error());
             else if (cancellation && cancellation()) reply.reject(unavailable(workspaceText("github.cancelled")));
             else {
-                auto review = self->reviewPackage(result.value(), &release);
+                auto review = self->reviewPackage(result.value(), &release, verifiedLegacyHash);
                 if (!review.hasValue()) reply.reject(review.error());
                 else {
+                    if (!verifiedLegacyHash.isEmpty()) {
+                        auto& reviews = self->legacySourceReviews_;
+                        for (auto entry = reviews.begin(); entry != reviews.end();) {
+                            if (entry->second.staging.expired()) entry = reviews.erase(entry);
+                            else ++entry;
+                        }
+                        reviews.insert_or_assign(result.value(), LegacySourceReview{stage,
+                            {release.repository, release.repositoryId}, verifiedLegacyHash, review.value().sha256});
+                    }
                     review.value().download = stage;
                     reply.resolve(std::move(review).value());
                 }
@@ -740,7 +798,8 @@ Task<void> WorkspaceExtensions::preparePlatformUpdate(ui::ExtensionCancellation 
     return reply.task();
 }
 
-Result<ui::ExtensionPreview> WorkspaceExtensions::reviewPackage(const QString& path, const ui::ExtensionRelease* source)
+Result<ui::ExtensionPreview> WorkspaceExtensions::reviewPackage(const QString& path, const ui::ExtensionRelease* source,
+                                                                const QString& verifiedLegacyHash)
 {
     using Output = Result<ui::ExtensionPreview>;
     const auto bundled = source && inputs_.stageBundledUpdate
@@ -781,8 +840,12 @@ Result<ui::ExtensionPreview> WorkspaceExtensions::reviewPackage(const QString& p
         if (source) {
             const std::optional<extensions::UpdateSource> origin{{source->repository, source->repositoryId}};
             const auto pinned = previous.updateSource ? previous.updateSource : previous.downloadedFrom;
+            const bool attachLegacyBusiness = previous.kind == "business" && previous.publisher == package.publisher &&
+                !package.publisher.isEmpty() && (pinned || previous.packageHash == verifiedLegacyHash);
+            const bool attachFirstSource = (package.kind == "language" || attachLegacyBusiness) &&
+                package.updateSource == origin;
             if ((pinned && pinned != origin) ||
-                (!previous.updateSource && (package.kind != "language" || package.updateSource != origin)) ||
+                (!previous.updateSource && !attachFirstSource) ||
                 previous.kind != package.kind || previous.pluginId != package.pluginId ||
                 QVersionNumber::fromString(package.version) <= QVersionNumber::fromString(previous.version))
                 return Output::failure(unavailable(workspaceText("github.updateDoesNotMatch")));
@@ -1102,6 +1165,9 @@ std::vector<ExtensionItem> WorkspaceExtensions::inventory() const
         item.actions.push_back(A::Install);
         describeUpdate(item);
         if (item.kind != ui::ExtensionKind::Desktop || !item.current) item.actions.push_back(A::Uninstall);
+        if (item.instances && workspacePackage(package) &&
+            (live == resident_.end() || !live->second.package.packageHash.isEmpty()))
+            item.actions.push_back(A::UninstallAndRemoveWorkspaceConfig);
         items.push_back(std::move(item));
     }
     // A manifest supplied through --module has no catalog record. Its instance cards still have real
@@ -1154,6 +1220,17 @@ std::vector<ExtensionItem> WorkspaceExtensions::inventory() const
             }
             ++item.instances;
         }
+        for (auto& row : missing) {
+            auto& item = row.second;
+            const auto repeated = std::count_if(missing.begin(), missing.end(), [&](const auto& other) {
+                return other.second.id == item.id;
+            });
+            const bool installedIdentity = std::any_of(items.begin(), items.end(), [&](const auto& other) {
+                return other.id == item.id || other.pluginId == item.pluginId;
+            });
+            if (repeated == 1 && !installedIdentity && !installationIdentity(inputs_.bundled, item.id, item.pluginId))
+                item.actions.push_back(A::Uninstall);
+        }
         for (auto& row : missing) items.push_back(std::move(row.second));
     }
     return items;
@@ -1161,7 +1238,11 @@ std::vector<ExtensionItem> WorkspaceExtensions::inventory() const
 
 Task<void> WorkspaceExtensions::reconcile(const loader::ParsedConfiguration& desired)
 {
-    const auto accepted = checked(session_->apply(checked(session_->preview(desired.normalizedYaml()))));
+    return saveAfterReconcile(checked(session_->apply(checked(session_->preview(desired.normalizedYaml())))));
+}
+
+Task<void> WorkspaceExtensions::saveAfterReconcile(const loader::AcceptedTarget& accepted)
+{
     Promise<void> reply;
     accepted.settled.thenOn(inputs_.scheduler, [owner = owner_, session = session_, scheduler = inputs_.scheduler,
                                                reply, revision = accepted.revision](const Result<loader::PlanReport>& plan) {
@@ -1182,6 +1263,82 @@ Task<void> WorkspaceExtensions::reconcile(const loader::ParsedConfiguration& des
         });
     });
     return reply.task();
+}
+
+Task<void> WorkspaceExtensions::removeWorkspaceReferences(std::shared_ptr<const loader::ValidatedCandidate> original,
+    const std::string& plugin, const std::string& alias, std::function<Result<void>(WorkspaceExtensions&)> commit)
+{
+    const auto& source = original->source();
+    const auto& entries = source.structure().entries();
+    if (std::none_of(entries.begin(), entries.end(), [&](const auto& row) {
+            return row.second.plugin == plugin && row.second.module == alias;
+        })) {
+        if (commit) checked(commit(*this));
+        return completedTask();
+    }
+    const auto target = checked(loader::removeConfigurationEntries(source, plugin, alias));
+    const auto workspace = session_;
+    const auto accepted = checked(workspace->apply(checked(workspace->preview(target.normalizedYaml()))));
+    Promise<void> reply;
+    const auto task = reply.task();
+    uninstallTask_ = task;
+    saveAfterReconcile(accepted).thenOn(inputs_.scheduler, [weak = weak_from_this(), workspace, original = std::move(original),
+                                                          revision = accepted.revision, commit = std::move(commit), reply]
+                                                         (const Result<void>& saved) {
+        const auto self = weak.lock();
+        if (!self || !self->owner_.identity().hasValue() || self->inputs_.closing() || self->session_ != workspace) {
+            reply.reject(unavailable(workspaceText("extensions.workspaceClosed")));
+            return;
+        }
+        const auto snapshot = workspace->snapshot();
+        if (!snapshot.hasValue()) { reply.reject(snapshot.error()); return; }
+        if (snapshot.value().coordinator.desiredRevision != revision) {
+            reply.reject(unavailable(workspaceText("extensions.workspaceChangeDidNotFinish")));
+            return;
+        }
+        const auto result = saved.hasValue() && commit ? commit(*self) : saved;
+        if (result.hasValue()) { reply.resolve(); return; }
+
+        // Restore the reviewed target only while it is still current. A failed file write must
+        // not overwrite an external edit. A failed catalog commit must restore the saved target.
+        const auto rollback = [&]() -> Task<void> {
+            const auto prior = checked(workspace->apply(checked(workspace->preview(original->source().normalizedYaml()))));
+            if (saved.hasValue()) return self->saveAfterReconcile(prior);
+            return prior.settled.thenOn(self->inputs_.scheduler, [](const Result<loader::PlanReport>& result) {
+                checked(result);
+            });
+        };
+        try {
+            rollback().thenOn(self->inputs_.scheduler, [reply, failure = result.error()](const Result<void>& restored) {
+                reply.reject(restored.hasValue() ? failure : restored.error());
+            });
+        } catch (const StartupError& error) {
+            reply.reject(error.detail);
+        }
+    });
+    return task;
+}
+
+Result<void> WorkspaceExtensions::unregisterWorkspacePackage(const Package& package, const QString& digest,
+                                                               const std::string& alias)
+{
+    const auto plugin = package.pluginId.toStdString();
+    const auto definitions = driver_->configurationDefinitions();
+    const auto module = definitions->module(plugin);
+    if (!module.hasValue()) return catalog_.remove(package.moduleId, digest);
+    if (module.value().alias != alias || module.value().manifest != "module.json")
+        return Result<void>::failure(unavailable(workspaceText("extensions.workspaceReferenceBelongsToADifferentModule")));
+    const auto live = resident_.find(package.moduleId);
+    if (live == resident_.end())
+        return Result<void>::failure(unavailable(workspaceText("extensions.workspaceChangeDidNotFinish")));
+    const auto detached = driver_->setPluginAvailability(plugin, module.value(), {});
+    if (!detached.hasValue()) return detached;
+    const auto removed = catalog_.remove(package.moduleId, digest);
+    if (!removed.hasValue()) {
+        const auto restored = driver_->setPluginAvailability(plugin, module.value(), live->second.definition);
+        if (!restored.hasValue()) return restored;
+    }
+    return removed;
 }
 
 Task<void> WorkspaceExtensions::updateInstances(const Package& package, Activation action)
@@ -1225,7 +1382,8 @@ Task<void> WorkspaceExtensions::updateInstances(const Package& package, Activati
 
 Task<void> WorkspaceExtensions::apply(ExtensionAction action, const QString& id, const QString& path, const QString& digest,
                                       std::optional<QString> expectedInstalledHash,
-                                      std::optional<extensions::UpdateSource> downloadedFrom)
+                                      std::optional<extensions::UpdateSource> downloadedFrom,
+                                      std::optional<QString> verifiedLegacyHash)
 {
     using A = ExtensionAction;
     if (inputs_.closing()) return failedTask(unavailable(workspaceText("extensions.workspaceIsUnavailable")));
@@ -1251,12 +1409,31 @@ Task<void> WorkspaceExtensions::apply(ExtensionAction action, const QString& id,
         const auto reviewed = checked(reviewPackage(path));
         if (reviewed.item.id != id || reviewed.sha256 != digest)
             return failedTask(unavailable(workspaceText("extensions.packageChangedSincePreview")));
-        const auto installed = checked(catalog_.install(path, digest, id, std::move(expectedInstalledHash), std::move(downloadedFrom)));
+        const auto installed = checked(catalog_.install(path, digest, id, std::move(expectedInstalledHash),
+                                                       std::move(downloadedFrom), std::move(verifiedLegacyHash)));
         return desired && workspacePackage(installed) ? updateInstances(installed, Activation::AfterInstall) : completedTask();
     }
     const auto inventory = checked(catalog_.installed());
     const auto it = std::find_if(inventory.begin(), inventory.end(), [&](const auto& item) { return item.moduleId == id; });
-    if (it == inventory.end()) return failedTask(unavailable(workspaceText("extensions.extensionIsNoLongerInstalled")));
+    if (it == inventory.end()) {
+        if (action == A::Uninstall && desired && digest.isEmpty()) {
+            const auto items = this->inventory();
+            const auto item = std::find_if(items.begin(), items.end(), [&](const auto& current) {
+                return current.id == id && current.missing && current.packageHash.isEmpty() &&
+                    std::find(current.actions.begin(), current.actions.end(), A::Uninstall) != current.actions.end();
+            });
+            if (item != items.end()) {
+                const auto plugin = item->pluginId.toStdString();
+                const auto& entries = desired->source().structure().entries();
+                const auto entry = std::find_if(entries.begin(), entries.end(), [&](const auto& row) {
+                    return row.second.plugin == plugin && row.second.module != "builtin";
+                });
+                if (entry != entries.end())
+                    return removeWorkspaceReferences(desired, plugin, entry->second.module);
+            }
+        }
+        return failedTask(unavailable(workspaceText("extensions.extensionIsNoLongerInstalled")));
+    }
     if (installationIdentity(inputs_.bundled, it->moduleId, it->pluginId))
         return failedTask(unavailable(workspaceText("extensions.protectedOrMissingExtensionIdentity")));
     const auto remove = [&] {
@@ -1286,15 +1463,33 @@ Task<void> WorkspaceExtensions::apply(ExtensionAction action, const QString& id,
             return failedTask(unavailable(workspaceText("extensions.thisActionIsUnavailableForTheSelected")));
         return completedTask();
     }
-    if (action == A::Uninstall) {
+    if (action == A::Uninstall || action == A::UninstallAndRemoveWorkspaceConfig) {
         if (id == inputs_.selected()) return failedTask(unavailable(workspaceText("extensions.switchAwayFromTheActiveDesktopBefore")));
-        remove();
-        if (it->kind == "desktop" || !desired) return completedTask();
-        const auto& source = desired->source();
         const auto live = resident_.find(id);
-        if (live != resident_.end() && live->second.package.packageHash.isEmpty()) return completedTask();
-        checked(driver_->setPluginAvailability(it->pluginId.toStdString(), {moduleAlias(source, *it), "module.json"}, {}));
-        return reconcile(source);
+        const bool configuredPackage = workspacePackage(*it) && desired &&
+            (live == resident_.end() || !live->second.package.packageHash.isEmpty());
+        if (it->packageHash != digest)
+            return failedTask(unavailable(workspaceText("extensions.theInstalledVersionChangedReviewItBefore")));
+        if (action == A::Uninstall) {
+            remove();
+            if (!configuredPackage) return completedTask();
+            const auto& source = desired->source();
+            checked(driver_->setPluginAvailability(it->pluginId.toStdString(), {moduleAlias(source, *it), "module.json"}, {}));
+            return reconcile(source);
+        }
+        if (!configuredPackage) return failedTask(unavailable(workspaceText("extensions.thisActionIsUnavailableForTheSelected")));
+        const auto plugin = it->pluginId.toStdString();
+        const auto module = driver_->configurationDefinitions()->module(plugin);
+        const auto alias = module.hasValue() ? module.value().alias : moduleAlias(desired->source(), *it);
+        if (alias != "extension" && alias != it->moduleId.toStdString())
+            return failedTask(unavailable(workspaceText("extensions.workspaceReferenceBelongsToADifferentModule")));
+        const auto& entries = desired->source().structure().entries();
+        if (std::none_of(entries.begin(), entries.end(), [&](const auto& row) {
+                return row.second.plugin == plugin && row.second.module == alias;
+            })) return failedTask(unavailable(workspaceText("extensions.thisActionIsUnavailableForTheSelected")));
+        return removeWorkspaceReferences(desired, plugin, alias, [package = *it, digest, alias](WorkspaceExtensions& self) {
+            return self.unregisterWorkspacePackage(package, digest, alias);
+        });
     }
     if (desired && workspacePackage(*it) && (action == A::Enable || action == A::Disable))
         return updateInstances(*it, action == A::Enable ? Activation::Enable : Activation::Disable);
