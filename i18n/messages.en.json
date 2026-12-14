@@ -1,4 +1,5 @@
 {
+  "extensions.companionMissing": "Required companion %1 is missing or incompatible. Check %2 or place its matching archive next to the selected package.",
   "extensions.defaultInstallFailed": "Could not install the default extension package %1.",
   "extensions.anAbsoluteExtensionDirectoryIsRequired": "An absolute extension directory is required.",
   "extensions.anUpdateCannotChangeTheExtensionS": "An update cannot change the extension's plugin ID or kind.",

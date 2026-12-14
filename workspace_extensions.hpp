@@ -58,7 +58,9 @@ private:
     ui::ExtensionItem describe(const extensions::Package& package) const;
     std::vector<ui::ExtensionItem> inventory() const;
     Result<ui::ExtensionPreview> reviewPackage(const QString& path, const ui::ExtensionRelease* source = nullptr,
-                                               const QString& verifiedLegacyHash = {});
+                                               const QString& verifiedLegacyHash = {}, extensions::Package* inspected = nullptr);
+    void reviewCompanions(Promise<ui::ExtensionPreview> reply, ui::ExtensionPreview root,
+                          std::vector<extensions::PackageCompanion> links, ui::ExtensionCancellation cancellation = {});
     void configureOnlineControls();
     void selectGitHubIdentity();
     void gitHubAccountChanged();
@@ -79,7 +81,17 @@ private:
     Task<void> apply(ui::ExtensionAction action, const QString& id, const QString& path, const QString& digest,
                      std::optional<QString> expectedInstalledHash,
                      std::optional<extensions::UpdateSource> downloadedFrom = std::nullopt,
-                     std::optional<QString> verifiedLegacyHash = std::nullopt);
+                     std::optional<QString> verifiedLegacyHash = std::nullopt,
+                     const ui::ExtensionPreview* selection = nullptr);
+    Task<void> installLinked(const ui::ExtensionPreview& review, const extensions::Package& root,
+                             std::shared_ptr<const loader::ValidatedCandidate> desired,
+                             std::optional<QString> verifiedLegacyHash);
+    Task<void> applyAndCommit(std::shared_ptr<const loader::ValidatedCandidate> original,
+                              const loader::ParsedConfiguration& target,
+                              std::function<Result<void>(WorkspaceExtensions&)> commit, bool requireApplied,
+                              std::function<Result<void>(WorkspaceExtensions&)> beforeRollback = {});
+    loader::ParsedConfiguration configureInstalled(const extensions::Package& package,
+        const loader::ParsedConfiguration& source, const loader::ValidatedCandidate& target, Activation action);
     loader::ConfiguredPlugin attach(const extensions::Package& package, const std::string& alias,
                                     extensions::ExtensionSource source = extensions::ExtensionSource::InstalledPackage);
     Task<void> updateInstances(const extensions::Package& package, Activation action);
@@ -116,7 +128,7 @@ private:
     std::map<QString, Resident> resident_;
     std::vector<std::weak_ptr<std::function<void()>>> observers_;
     bool applying_ = false;
-    std::optional<Task<void>> uninstallTask_;
+    std::optional<Task<void>> workspaceMutation_;
     struct ActiveDesktop {
         QString moduleId;
         QString hash;

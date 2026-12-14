@@ -27,7 +27,7 @@ void write(const QString& path, const QByteArray& bytes)
 QString package(const QStringList& args, const QDir& directory, int library)
 {
     const auto metadata = directory.filePath("fixture.json");
-    write(metadata, R"({"formatVersion":1,"kind":"business","name":"Uninstall fixture","publisher":"Test","defaultConfig":{"generation":"fresh"}})");
+    write(metadata, R"({"formatVersion":2,"kind":"business","name":"Uninstall fixture","publisher":"Test","defaultConfig":{"generation":"fresh"}})");
     const auto output = directory.filePath(QStringLiteral("fixture-%1.pluginpkg").arg(library));
     QProcess cmake;
     cmake.start(args[1], {"-DLIBRARY=" + args[library], "-DPACKAGE_JSON=" + metadata, "-DOUTPUT=" + output, "-P", args[2]});

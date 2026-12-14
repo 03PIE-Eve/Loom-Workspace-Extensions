@@ -3,6 +3,7 @@
  */
 #include "package_p.hpp"
 #include "removal.hpp"
+#include "linked_install.hpp"
 #include "desktop_text.hpp"
 #include <plugin_runtime/module/install.hpp>
 #include <QCryptographicHash>
@@ -19,6 +20,7 @@
 #include <QSet>
 #include <QTemporaryDir>
 #include <algorithm>
+#include <memory>
 #include <utility>
 
 namespace plugin_runtime::extensions {
@@ -63,7 +65,7 @@ QJsonObject serialize(const UpdateSource& source)
 
 QJsonObject serialize(const Package& p, ReleaseFields fields = ReleaseFields::Current)
 {
-    QJsonObject json{{"formatVersion", 1}, {"kind", p.kind}, {"name", p.name}, {"publisher", p.publisher},
+    QJsonObject json{{"formatVersion", p.kind == "language" ? 1 : 2}, {"kind", p.kind}, {"name", p.name}, {"publisher", p.publisher},
         {"description", p.description}, {"defaultConfig", QJsonDocument::fromJson(p.defaultConfig.toUtf8()).object()},
         {"moduleId", p.moduleId}, {"pluginId", p.pluginId}, {"version", p.version}, {"sha256", p.sha256},
         {"packageHash", p.packageHash}, {"icon", QString::fromLatin1(p.icon.toBase64())}};
@@ -79,6 +81,15 @@ QJsonObject serialize(const Package& p, ReleaseFields fields = ReleaseFields::Cu
     if (!p.issues.isEmpty()) json.insert("bugs", p.issues);
     if (!p.license.isEmpty()) json.insert("license", p.license);
     if (p.updateSource) json.insert("updateSource", serialize(*p.updateSource));
+    if (!p.companions.empty()) {
+        QJsonArray companions;
+        for (const auto& link : p.companions) {
+            companions.append(QJsonObject{{"moduleId", link.moduleId}, {"repository", link.repository},
+                {"repositoryId", static_cast<double>(link.repositoryId)}, {"minVersion", link.minVersion},
+                {"maxVersion", link.maxVersion}, {"optional", link.optional}});
+        }
+        json.insert("companions", companions);
+    }
     if (!p.workbenchVersion.isEmpty())
         json.insert("workbench", QJsonObject{{"version", p.workbenchVersion}, {"contract", p.workbenchContract}});
     return json;
@@ -87,6 +98,7 @@ QJsonObject serialize(const Package& p, ReleaseFields fields = ReleaseFields::Cu
 QString fingerprint(const Package& p, ReleaseFields fields = ReleaseFields::Current)
 {
     auto json = serialize(p, fields);
+    json.insert("formatVersion", 1); // Keep catalog release fingerprints independent of archive schema upgrades.
     json.remove("packageHash"); // A ZIP timestamp alone must not change release identity.
     return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(json).toJson(QJsonDocument::Compact),
                                                        QCryptographicHash::Sha256).toHex());
@@ -102,7 +114,12 @@ bool digest(const QString& value)
 Result<Package> deserialize(const QJsonObject& object, const QDir& root)
 {
     Package p;
-    const auto read = detail::readPresentation(object, p);
+    // An installed record is index metadata, not an installable archive. Allow the user to remove
+    // an old native selection even when its binary was built against a superseded host contract.
+    auto presentation = object;
+    if (presentation.value("kind") != "language" && presentation.value("formatVersion") == QJsonValue(1))
+        presentation.insert("formatVersion", 2);
+    const auto read = detail::readPresentation(presentation, p);
     if (!read.hasValue()) return Result<Package>::failure(read.error());
     if (object.contains("downloadedFrom")) {
         auto source = detail::readUpdateSource(object.value("downloadedFrom"));
@@ -377,12 +394,58 @@ Result<void> Catalog::installDefault(const QString& file, const QString& sha256)
     return installed.hasValue() ? Result<void>::success() : Result<void>::failure(installed.error());
 }
 
-Result<Package> Catalog::installPackage(const QString& file, const QString& expectedPackageHash, const QString& expectedModuleId,
-                                        std::optional<QString> expectedInstalledHash,
-                                        std::optional<UpdateSource> downloadedFrom, std::optional<QString> verifiedLegacyHash,
-                                        bool seed)
+bool matchesCompanion(const PackageCompanion& companion, const Package& package)
+{
+    const auto version = QVersionNumber::fromString(package.version);
+    return package.moduleId == companion.moduleId && package.companions.empty() &&
+        (package.kind == "business" || package.kind == "service") &&
+        package.updateSource == UpdateSource{companion.repository, companion.repositoryId} &&
+        version.toString() == package.version && version >= QVersionNumber::fromString(companion.minVersion) &&
+        version < QVersionNumber::fromString(companion.maxVersion);
+}
+
+namespace {
+struct PendingIndex {
+    explicit PendingIndex(const QString& directory)
+        : root(directory), lock(root.filePath("catalog.lock")), output(root.filePath(indexName)) {}
+    QDir root;
+    QLockFile lock;
+    QSaveFile output;
+    Index index;
+    QStringList newArtifacts, newLocalizations;
+    bool committed = false;
+    ~PendingIndex()
+    {
+        if (committed) return;
+        for (const auto& hash : newArtifacts)
+            (void)detail::reclaimArtifact(root.filePath("artifacts"), hash);
+        if (!redirected(QFileInfo(root.filePath("languages"))))
+            for (const auto& path : newLocalizations) (void)QFile::remove(path);
+    }
+    Result<void> publish()
+    {
+        if (committed || !output.commit())
+            return Result<void>::failure(indexError(workspaceText("extensions.cannotAtomicallyPublishTheExtensionCatalog"), ErrorCode::ConfigIo));
+        committed = true;
+        collect(root, index);
+        lock.unlock();
+        return Result<void>::success();
+    }
+};
+
+Result<Package> stagePackage(PendingIndex& batch, const ReviewedPackage& review, bool seed)
 {
     using Output = Result<Package>;
+    auto& index = batch.index;
+    const auto& root = batch.root;
+    const auto& [file, expectedPackageHash, expectedModuleId, expectedInstalledHash, downloadedFrom, verifiedLegacyHash, reuse] = review;
+    if (reuse) {
+        const auto installed = index.current.constFind(expectedModuleId);
+        if (installed == index.current.cend() || installed->packageHash != expectedPackageHash ||
+            expectedInstalledHash != expectedPackageHash)
+            return Output::failure(indexError(workspaceText("extensions.theInstalledVersionChangedAfterPreviewReview"), ErrorCode::ConfigConflict));
+        return Output::success(*installed);
+    }
     QTemporaryDir staging;
     if (!staging.isValid()) return Output::failure(indexError(workspaceText("extensions.cannotCreateStagingDirectory"), ErrorCode::ConfigIo));
     auto unpacked = detail::unpack(file, staging.path());
@@ -393,14 +456,8 @@ Result<Package> Catalog::installPackage(const QString& file, const QString& expe
         return Output::failure(indexError(workspaceText("extensions.theSelectedPackageHasADifferentModule")));
 
     const bool language = p.kind == "language";
-    const QDir root(root_);
-    if (!root.isAbsolute() || !root.mkpath(language ? "." : "artifacts"))
+    if (!root.mkpath(language ? "." : "artifacts"))
         return Output::failure(indexError(workspaceText("extensions.cannotOpenExtensionStorage"), ErrorCode::ConfigIo));
-    QLockFile lock(root.filePath("catalog.lock"));
-    if (!lock.tryLock(writerWaitMs)) return Output::failure(indexError(workspaceText("extensions.extensionCatalogIsBusy"), ErrorCode::ConfigIo));
-    auto loaded = load(root);
-    if (!loaded.hasValue()) return Output::failure(loaded.error());
-    auto index = std::move(loaded).value();
     const auto selected = index.current.constFind(p.moduleId);
     if (seed) {
         const auto releases = index.releases.keys();
@@ -456,16 +513,13 @@ Result<Package> Catalog::installPackage(const QString& file, const QString& expe
     }
     const auto resource = installLocalizations(root, staging.path(), p);
     if (!resource.hasValue()) return Output::failure(resource.error());
-    const auto discardUnpublishedLocalization = [&] {
-        if (resource.value() && !localizationReferenced && !redirected(QFileInfo(root.filePath("languages"))))
-            (void)QFile::remove(p.resourcePath);
-    };
+    if (resource.value() && !localizationReferenced) batch.newLocalizations.push_back(p.resourcePath);
     if (!language) {
+        const auto existing = QFileInfo::exists(root.filePath("artifacts/" + p.sha256)) ||
+            std::any_of(index.current.cbegin(), index.current.cend(), [&](const auto& row) { return row.sha256 == p.sha256; });
         const auto artifact = installNative(root.filePath("artifacts"), staging.path(), p, index);
-        if (!artifact.hasValue()) {
-            discardUnpublishedLocalization();
-            return Output::failure(artifact.error());
-        }
+        if (!artifact.hasValue()) return Output::failure(artifact.error());
+        if (!existing) batch.newArtifacts.push_back(p.sha256);
     }
     const auto previous = index.current.constFind(p.moduleId);
     const bool sameArchive = previous != index.current.cend() && previous->packageHash == p.packageHash;
@@ -475,13 +529,73 @@ Result<Package> Catalog::installPackage(const QString& file, const QString& expe
     index.retiredLocalizations.remove(localization);
     index.releases.insert(releaseKey(p), identity);
     index.current.insert(p.moduleId, p);
-    const auto committed = save(root, index);
-    if (!committed.hasValue()) {
-        discardUnpublishedLocalization();
-        return Output::failure(committed.error());
-    }
-    collect(root, index);
     return Output::success(std::move(p));
+}
+
+Result<PreparedInstall> prepareInstall(const QString& directory, const std::vector<ReviewedPackage>& selected, bool seed)
+{
+    using Output = Result<PreparedInstall>;
+    const auto conflict = [] { return Output::failure(indexError(workspaceText("extensions.packageChangedSincePreview"), ErrorCode::ConfigConflict)); };
+    if (selected.empty() || selected.front().reuse) return conflict();
+    auto pending = std::make_shared<PendingIndex>(directory);
+    const auto& root = pending->root;
+    if (!root.isAbsolute() || !root.mkpath("."))
+        return Output::failure(indexError(workspaceText("extensions.cannotOpenExtensionStorage"), ErrorCode::ConfigIo));
+    if (!pending->lock.tryLock(writerWaitMs))
+        return Output::failure(indexError(workspaceText("extensions.extensionCatalogIsBusy"), ErrorCode::ConfigIo));
+    auto loaded = load(root);
+    if (!loaded.hasValue()) return Output::failure(loaded.error());
+    pending->index = std::move(loaded).value();
+
+    PreparedInstall prepared;
+    auto primary = stagePackage(*pending, selected.front(), seed);
+    if (!primary.hasValue()) return Output::failure(primary.error());
+    prepared.packages.append(std::move(primary).value());
+    const auto links = prepared.packages.front().companions;
+    std::size_t position = 1;
+    for (const auto& link : links) {
+        if (position == selected.size() || selected[position].moduleId != link.moduleId) {
+            if (link.optional) continue;
+            return conflict();
+        }
+        const auto& candidate = selected[position++];
+        const auto installed = pending->index.current.value(link.moduleId);
+        if (!installed.moduleId.isEmpty() &&
+            (installed.updateSource != UpdateSource{link.repository, link.repositoryId} ||
+             (!candidate.reuse && matchesCompanion(link, installed) &&
+              installed.workbenchContract == prepared.packages.front().workbenchContract))) return conflict();
+        auto staged = stagePackage(*pending, candidate, false);
+        if (!staged.hasValue()) return Output::failure(staged.error());
+        if (!matchesCompanion(link, staged.value()) ||
+            QVersionNumber::fromString(staged.value().version) < QVersionNumber::fromString(installed.version))
+            return conflict();
+        prepared.packages.append(std::move(staged).value());
+    }
+    if (position != selected.size()) return conflict();
+    const auto staged = prepareSave(pending->output, pending->index);
+    if (!staged.hasValue()) return Output::failure(staged.error());
+    prepared.commit = [pending] { return pending->publish(); };
+    return Output::success(std::move(prepared));
+}
+}
+
+Result<PreparedInstall> prepareLinkedInstall(const QString& directory, const std::vector<ReviewedPackage>& selected)
+{
+    return prepareInstall(directory, selected, false);
+}
+
+Result<Package> Catalog::installPackage(const QString& file, const QString& expectedPackageHash, const QString& expectedModuleId,
+                                        std::optional<QString> expectedInstalledHash,
+                                        std::optional<UpdateSource> downloadedFrom, std::optional<QString> verifiedLegacyHash,
+                                        bool seed)
+{
+    auto prepared = prepareInstall(root_, {{file, expectedPackageHash, expectedModuleId, expectedInstalledHash,
+                                            downloadedFrom, verifiedLegacyHash}}, seed);
+    if (!prepared.hasValue()) return Result<Package>::failure(prepared.error());
+    auto staged = std::move(prepared).value();
+    auto result = staged.commit();
+    if (!result.hasValue()) return Result<Package>::failure(result.error());
+    return Result<Package>::success(std::move(staged.packages.front()));
 }
 
 Result<void> Catalog::remove(const QString& moduleId, const QString& expectedPackageHash)

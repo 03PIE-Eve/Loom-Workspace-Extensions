@@ -1,5 +1,5 @@
 {
-  "formatVersion": 1,
+  "formatVersion": 2,
   "kind": "service",
   "name": "Workspace Extensions",
   "publisher": "03pie",
