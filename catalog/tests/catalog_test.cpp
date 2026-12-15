@@ -244,7 +244,7 @@ void test(const QStringList& args)
     expect(require(catalog.installed()).isEmpty() && !QFileInfo::exists(root), "read-only first launch");
     const auto pack = [&](const QString& dll, const QString& output, const QString& publisher,
                           const QString& readme = {}, const QJsonObject& fields = {}, const QString& changelog = {}) {
-        QJsonObject descriptor{{"formatVersion", 1}, {"kind", "business"}, {"name", "Notebook"},
+        QJsonObject descriptor{{"formatVersion", 2}, {"kind", "business"}, {"name", "Notebook"},
             {"publisher", publisher}, {"defaultConfig", QJsonObject{{"label", "Example"}}}};
         for (auto field = fields.begin(); field != fields.end(); ++field)
             descriptor.insert(field.key(), field.value());

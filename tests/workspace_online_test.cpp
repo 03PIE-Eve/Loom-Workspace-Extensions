@@ -3,6 +3,8 @@
 #include "workspace_test_support.hpp"
 
 #include <plugin_runtime/kernel.hpp>
+#include <plugin_runtime/loader/qt_store.hpp>
+#include <plugin_runtime/loader/session.hpp>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
@@ -94,7 +96,7 @@ BundleFixture bundledPackage(const QStringList& args, const QDir& directory, con
     const auto descriptor = directory.filePath("bundled-fixture.json");
     const auto messages = directory.filePath("messages.en.json");
     const auto package = directory.filePath("bundled.pluginpkg");
-    write(descriptor, QJsonDocument(QJsonObject{{"formatVersion", 1}, {"kind", "service"},
+    write(descriptor, QJsonDocument(QJsonObject{{"formatVersion", 2}, {"kind", "service"},
         {"name", "Fixture service"}, {"publisher", "Test"},
         {"updateSource", QJsonObject{{"repository", origin}, {"repositoryId", repositoryId}}}
     }).toJson());
@@ -122,7 +124,7 @@ BusinessFixture businessPackages(const QStringList& args, const QDir& directory)
 {
     const auto build = [&](const QString& library, const QString& file, const QString& origin = {}, int originId = 0) {
         const auto descriptor = directory.filePath(QStringLiteral("business-fixture.json"));
-        QJsonObject package{{"formatVersion", 1}, {"kind", "business"}, {"name", "Business fixture"}, {"publisher", "Test"}};
+        QJsonObject package{{"formatVersion", 2}, {"kind", "business"}, {"name", "Business fixture"}, {"publisher", "Test"}};
         QStringList options{QStringLiteral("-DLIBRARY=") + library};
         if (!origin.isEmpty()) {
             package.insert("updateSource", QJsonObject{{"repository", origin}, {"repositoryId", originId}});
@@ -138,6 +140,16 @@ BusinessFixture businessPackages(const QStringList& args, const QDir& directory)
 
 class GitHubFixture {
 public:
+    GitHubFixture() = default;
+    void publish(const extensions::Package& package, const QByteArray& bytes)
+    {
+        const auto& origin = *package.updateSource;
+        addRepository(origin.repository, static_cast<int>(origin.repositoryId));
+        const auto candidate = addPackage(origin.repository, package.version, "fixture.pluginpkg", bytes,
+            {{"moduleId", package.moduleId}, {"workbenchVersion", workbenchVersion},
+             {"workbenchContract", "1"}, {"platform", "windows-x64"}});
+        addJson(api(origin.repository) + "/releases", QJsonDocument(QJsonArray{candidate}));
+    }
     GitHubFixture(const QByteArray& first, const QByteArray& next, const QByteArray& legacy,
                   const BundleFixture& bundle, const BundleFixture& parallel, const BundleFixture& incomplete,
                   const BusinessFixture& business)
@@ -651,13 +663,149 @@ void verify(const QByteArray& first, const QByteArray& next, const QByteArray& l
     require(scheduler->close());
 }
 
+class LinkedWriter final : public loader::IConfigurationWriter {
+public:
+    explicit LinkedWriter(const QString& file) : writer(file) {}
+    Task<loader::ConfigurationFileCommit> commit(std::shared_ptr<const loader::ValidatedCandidate> target,
+                                                loader::ConfigurationFileVersion expected) override
+    {
+        ++attempts;
+        if (attempts != 1) return writer.commit(std::move(target), std::move(expected));
+        Promise<loader::ConfigurationFileCommit> failed;
+        failed.reject(makeError(ErrorCode::ConfigIo, "simulated workspace save failure"));
+        return failed.task();
+    }
+    int attempts = 0;
+    loader::QtConfigurationWriter writer;
+};
+
+void verifyLinked(const QStringList& args, const QDir& directory)
+{
+    GitHubFixture server;
+    const auto make = [&](int index, const QJsonArray& companions = {}) {
+        const auto name = QStringLiteral("fixture%1").arg(index);
+        const auto descriptor = directory.filePath(name + ".json");
+        const auto path = directory.filePath(name + ".pluginpkg");
+        const auto origin = "https://github.com/example/" + name;
+        QJsonObject package{{"formatVersion", 2}, {"kind", "business"}, {"name", name}, {"publisher", "Test"},
+            {"updateSource", QJsonObject{{"repository", origin}, {"repositoryId", 100 + index}}}};
+        if (!companions.isEmpty()) package.insert("companions", companions);
+        write(descriptor, QJsonDocument(package).toJson());
+        const auto bytes = pack(args, descriptor, path, {"-DLIBRARY=" + args[index],
+            "-DWORKBENCH_VERSION=" + workbenchVersion, "-DWORKBENCH_CONTRACT=1"});
+        const auto inspected = require(extensions::Catalog::preview(path));
+        server.publish(inspected, bytes);
+        return path;
+    };
+    const auto link = [](const QString& path, bool optional) {
+        const auto package = require(extensions::Catalog::preview(path));
+        return QJsonObject{{"moduleId", package.moduleId}, {"repository", package.updateSource->repository},
+            {"repositoryId", int(package.updateSource->repositoryId)}, {"minVersion", "1.1.0"},
+            {"maxVersion", "2.0.0"}, {"optional", optional}};
+    };
+    const auto requiredPath = make(3), optionalPath = make(4);
+    const auto primary = make(7, {link(requiredPath, false), link(optionalPath, true)});
+    const auto root = require(extensions::Catalog::preview(primary));
+    extensions::Catalog catalog;
+    expect(!catalog.install(primary, root.packageHash).hasValue() && require(catalog.installed()).isEmpty(),
+           "single install cannot bypass the required companion");
+
+    auto scheduler = std::make_shared<qt::QtScheduler>();
+    auto kernel = std::make_shared<Kernel>(scheduler);
+    auto inputs = std::make_shared<workbench::WorkspaceInputs>();
+    inputs->kernel = kernel;
+    inputs->scheduler = scheduler;
+    inputs->closing = [] { return false; };
+    inputs->selected = [] { return QString{}; };
+    inputs->requested = [] { return Result<QString>::success({}); };
+    inputs->workbenchContract = QStringLiteral("1");
+    inputs->loadQt = [kernel](const extensions::Package& package, extensions::ExtensionSource) {
+        const auto plugin = kernel->registerPlugin(package.pluginId.toStdString(), [](Context) { return completedTask(); });
+        if (!plugin.hasValue()) return Result<workbench::LoadedWorkspaceRuntime>::failure(plugin.error());
+        return Result<workbench::LoadedWorkspaceRuntime>::success({plugin.value(), {}});
+    };
+    auto input = require(kernel->services().stage({workbench::workspaceInputsKey}, inputs));
+    require(input.publish());
+    const auto contract = workbench::workspaceExtensionsContract();
+    auto github = std::make_shared<github::Releases>(server.transport());
+    const auto runtime = require(kernel->registerPlugin(contract.id, [github](Context context) {
+        return workbench::activateWorkspaceExtensions(std::move(context), github);
+    }, contract.dependencies, contract.outputs));
+    require(*wait(require(kernel->mount(runtime)).ready()));
+    auto service = require(kernel->services().find<workbench::WorkspaceExtensionSession>({workbench::workspaceSessionKey}));
+    std::shared_ptr<ui::ExtensionControls> controls;
+    const auto path = directory.filePath("linked.yaml");
+    const QByteArray empty("formatVersion: 1\nplugins: []\n");
+    write(path, empty);
+    const auto source = require(loader::parseConfiguration(empty.toStdString()));
+    const auto writer = std::make_shared<LinkedWriter>(path);
+    std::shared_ptr<loader::ConfigurationSession> session;
+    require(service.withService([&](auto& workspace) {
+        workspace.prepare(source, {});
+        controls = workspace.controls();
+        session = std::make_shared<loader::ConfigurationSession>(scheduler, workspace.driver(), writer,
+            require(loader::readConfigurationFile(path)));
+    }));
+    const auto accepted = require(session->apply(require(session->preview(empty.toStdString()))));
+    expect(require(*wait(accepted.settled)).outcome == loader::PlanOutcome::Applied, "initial empty workspace");
+    require(service.withService([&](auto& workspace) { workspace.bindSession(session); }));
+
+    const auto requiredBytes = read(requiredPath);
+    write(requiredPath, "wrong");
+    expect(!wait(controls->preview(primary))->hasValue(), "a missing required archive blocks preview");
+    write(requiredPath, requiredBytes);
+    const auto optionalBytes = read(optionalPath);
+    write(optionalPath, "wrong");
+    const auto partial = require(*wait(controls->preview(primary)));
+    expect(partial.companions.size() == 2 && partial.companions[0].selected && !partial.companions[0].optional &&
+        !partial.companions[1].selected && partial.companions[1].optional, "optional archive may be absent");
+    write(optionalPath, optionalBytes);
+    auto local = require(*wait(controls->preview(primary)));
+    expect(local.companions.size() == 2 && local.companions.back().selected, "default local selection");
+    local.companions.front().selected = false;
+    expect(!wait(controls->installReviewed(local))->hasValue(), "required package cannot be unchecked");
+    local.companions.front().selected = true;
+    write(optionalPath, "changed");
+    expect(!wait(controls->installReviewed(local))->hasValue() && require(catalog.installed()).isEmpty() && !writer->attempts,
+           "changed final archive rolls back all staged packages before workspace changes");
+    write(optionalPath, optionalBytes);
+    const auto releases = require(*wait(controls->findGitHub(root.updateSource->repository)));
+    expect(releases.size() == 1, "linked root release");
+    auto online = require(*wait(controls->previewGitHub(releases.front(), {}, {})));
+    expect(online.companions.size() == 2 && online.companions.front().download && online.companions.back().download,
+           "linked GitHub release downloads independently staged packages");
+    online.companions.back().selected = false;
+    expect(!wait(controls->installReviewed(online))->hasValue() && writer->attempts == 1 &&
+           require(catalog.installed()).isEmpty() && read(path) == empty && require(session->snapshot()).coordinator.running.empty(),
+           "failed workspace save must restore running instances and leave catalog unpublished");
+    require(*wait(controls->installReviewed(online)));
+    expect(require(catalog.installed()).size() == 2 && writer->attempts == 2 &&
+           require(session->snapshot()).coordinator.running.size() == 2, "one commit installs both required packages");
+    expect(!wait(controls->installReviewed(local))->hasValue(), "stale review cannot overwrite the new selection");
+    const auto reuse = require(*wait(controls->preview(primary)));
+    expect(reuse.companions.front().reuse && !reuse.companions.back().reuse, "reuse compatible installed companion");
+    require(*wait(controls->installReviewed(reuse)));
+    expect(require(catalog.installed()).size() == 3 && require(session->snapshot()).coordinator.running.size() == 3,
+           "optional package joins existing workspace without duplicate instances");
+    require(*wait(session->close()));
+    expect(require(*wait(kernel->close())).quiescent, "linked workspace closes");
+    require(input.retire());
+    require(input.release());
+    require(scheduler->close());
+}
+
 void run(const QStringList& args)
 {
-    expect(args.size() == 8, "missing SDK package writer or native fixture");
+    expect(args.size() == 8 || args.size() == 9, "missing SDK package writer or native fixture");
     auto profile = isolatedProfile(QStringLiteral("PluginRuntimeWorkspaceOnline-"));
     QTemporaryDir stage;
     expect(stage.isValid(), "cannot create the package fixture directory");
     const QDir directory(stage.path());
+    if (args.last() == "--linked") {
+        verifyLinked(args, directory);
+        removeProfile(profile);
+        return;
+    }
     const auto first = languagePackage(args, directory, "1.0.0");
     const auto next = languagePackage(args, directory, "1.1.0");
     const auto legacy = languagePackage(args, directory, "0.9.0", false);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(PluginRuntimeWorkspaceExtensions VERSION 1.0.2 LANGUAGES CXX)
+project(PluginRuntimeWorkspaceExtensions VERSION 1.1.0 LANGUAGES CXX)
 
 if(NOT PROJECT_IS_TOP_LEVEL)
     message(FATAL_ERROR "Build Workspace Extensions independently with the installed PluginRuntime Workbench SDK.")
@@ -13,7 +13,7 @@ if(MSVC AND PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX)
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "${PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX}")
 endif()
 
-find_package(WorkbenchHost 1.0.1 EXACT CONFIG REQUIRED)
+find_package(WorkbenchHost 1.1.0 EXACT CONFIG REQUIRED)
 set(PLUGIN_RUNTIME_SDK_VERSION "${PluginRuntime_VERSION}")
 set(extension_contracts "${WorkbenchHost_PRIVATE_INCLUDE_DIR}")
 include("${WorkbenchHost_CMAKE_DIR}/BundledService.cmake")
@@ -59,16 +59,19 @@ if(BUILD_TESTING)
     add_executable(plugin_runtime_workspace_online_tests tests/workspace_online_test.cpp)
     plugin_runtime_target_defaults(plugin_runtime_workspace_online_tests)
     target_include_directories(plugin_runtime_workspace_online_tests PRIVATE "${extension_contracts}" "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(plugin_runtime_workspace_online_tests PRIVATE plugin_runtime_workspace_extension_runtime PluginRuntime::Qt)
+    target_link_libraries(plugin_runtime_workspace_online_tests PRIVATE plugin_runtime_workspace_extension_runtime
+        WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
     add_dependencies(plugin_runtime_workspace_online_tests plugin_runtime_catalog_fixture_next
         plugin_runtime_catalog_parallel_fixture plugin_runtime_workspace_extensions
         plugin_runtime_legacy_business_old plugin_runtime_legacy_business_next)
-    add_test(NAME extensions.workspace_online COMMAND plugin_runtime_workspace_online_tests
+    set(online_fixtures
         "${CMAKE_COMMAND}" "${WorkbenchHost_CMAKE_DIR}/WriteExtensionPackage.cmake"
         "$<TARGET_FILE:plugin_runtime_catalog_fixture_next>" "$<TARGET_FILE:plugin_runtime_catalog_parallel_fixture>"
         "$<TARGET_FILE:plugin_runtime_workspace_extensions>"
         "$<TARGET_FILE:plugin_runtime_legacy_business_old>" "$<TARGET_FILE:plugin_runtime_legacy_business_next>")
-    set_tests_properties(extensions.workspace_online PROPERTIES TIMEOUT 45)
+    add_test(NAME extensions.workspace_online COMMAND plugin_runtime_workspace_online_tests ${online_fixtures})
+    add_test(NAME extensions.linked_install COMMAND plugin_runtime_workspace_online_tests ${online_fixtures} --linked)
+    set_tests_properties(extensions.workspace_online extensions.linked_install PROPERTIES TIMEOUT 45)
 
     add_executable(plugin_runtime_workspace_uninstall_tests tests/workspace_uninstall_test.cpp)
     plugin_runtime_target_defaults(plugin_runtime_workspace_uninstall_tests)

@@ -158,7 +158,7 @@ void run(const QStringList& args)
     const auto package = temp.filePath("desktop.pluginpkg");
     const auto undeclared = temp.filePath("desktop-undeclared.pluginpkg");
     QFile descriptor(temp.filePath("package.json"));
-    expect(descriptor.open(QIODevice::WriteOnly) && descriptor.write(R"({"formatVersion":1,"kind":"desktop","name":"Test desktop","publisher":"Test"})") > 0,
+    expect(descriptor.open(QIODevice::WriteOnly) && descriptor.write(R"({"formatVersion":2,"kind":"desktop","name":"Test desktop","publisher":"Test"})") > 0,
            "cannot write the full-desktop descriptor fixture");
     descriptor.close();
     const auto write = [&](const QString& output, bool declareContract) {

@@ -1,5 +1,10 @@
 # Workspace Extensions
 
+## 1.1.0
+
+- Review required and optional companion packages when installing from a local directory or GitHub. Reuse compatible installations and publish selected packages together after the workspace accepts the changes.
+- Require the Workbench SDK 1.1.0 and contract 7 for the native service.
+
 ## 1.0.2
 
 - Let compatible extensions delete their local data and clear their configuration from every managed workspace during manual uninstall.
