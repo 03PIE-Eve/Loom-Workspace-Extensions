@@ -1,8 +1,6 @@
-add_library(plugin_runtime_extensions STATIC catalog.cpp)
-add_library(PluginRuntime::Extensions ALIAS plugin_runtime_extensions)
-target_include_directories(plugin_runtime_extensions PRIVATE "${extension_contracts}")
-target_link_libraries(plugin_runtime_extensions PUBLIC WorkbenchHost::ExtensionPackage)
-plugin_runtime_target_defaults(plugin_runtime_extensions)
+# 只有测试宿主需要构造具体目录。管理器插件使用 WorkspaceInputs 提供的契约。
+add_library(plugin_runtime_extensions INTERFACE)
+target_link_libraries(plugin_runtime_extensions INTERFACE WorkbenchHost::ExtensionPackage)
 if(BUILD_TESTING)
     set(fixture_source "${WorkbenchHost_PRIVATE_INCLUDE_DIR}/../../templates/qt-ui-plugin/plugin.cpp")
     plugin_runtime_add_qt_ui_plugin(plugin_runtime_catalog_fixture SOURCE "${fixture_source}"
@@ -12,7 +10,7 @@ if(BUILD_TESTING)
     add_executable(plugin_runtime_extension_catalog_tests tests/catalog_test.cpp)
     plugin_runtime_target_defaults(plugin_runtime_extension_catalog_tests)
     target_include_directories(plugin_runtime_extension_catalog_tests PRIVATE "${extension_contracts}")
-    target_link_libraries(plugin_runtime_extension_catalog_tests PRIVATE PluginRuntime::Extensions)
+    target_link_libraries(plugin_runtime_extension_catalog_tests PRIVATE WorkbenchHost::HostCatalog)
     add_dependencies(plugin_runtime_extension_catalog_tests plugin_runtime_catalog_fixture plugin_runtime_catalog_fixture_next plugin_runtime_workspace_extensions_package)
     add_test(NAME extensions.offline_catalog COMMAND plugin_runtime_extension_catalog_tests
         "${CMAKE_COMMAND}" "${WorkbenchHost_CMAKE_DIR}/WriteExtensionPackage.cmake"

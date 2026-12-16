@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(PluginRuntimeWorkspaceExtensions VERSION 1.1.0 LANGUAGES CXX)
+project(PluginRuntimeWorkspaceExtensions VERSION 2.0.0 LANGUAGES CXX)
 
 if(NOT PROJECT_IS_TOP_LEVEL)
     message(FATAL_ERROR "Build Workspace Extensions independently with the installed PluginRuntime Workbench SDK.")
@@ -13,7 +13,10 @@ if(MSVC AND PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX)
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "${PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX}")
 endif()
 
-find_package(WorkbenchHost 1.1.0 EXACT CONFIG REQUIRED)
+find_package(WorkbenchHost 2.0.0 EXACT CONFIG REQUIRED)
+if(NOT WorkbenchHost_BUNDLE_CONTRACT STREQUAL "8" OR NOT PluginRuntime_VERSION STREQUAL "0.5.0")
+    message(FATAL_ERROR "This plugin requires Workbench contract 8 and PluginRuntime SDK 0.5.0")
+endif()
 set(PLUGIN_RUNTIME_SDK_VERSION "${PluginRuntime_VERSION}")
 set(extension_contracts "${WorkbenchHost_PRIVATE_INCLUDE_DIR}")
 include("${WorkbenchHost_CMAKE_DIR}/BundledService.cmake")
@@ -29,10 +32,10 @@ configure_file(i18n/messages.en.json "${extension_messages}" COPYONLY)
 
 add_subdirectory(catalog)
 add_library(plugin_runtime_workspace_extension_runtime STATIC
-    workspace_extensions.cpp workspace_purge.cpp github_account.cpp github_releases.cpp)
+    workspace_extensions.cpp github_account.cpp github_releases.cpp)
 plugin_runtime_target_defaults(plugin_runtime_workspace_extension_runtime)
 target_include_directories(plugin_runtime_workspace_extension_runtime PRIVATE "${extension_contracts}")
-target_link_libraries(plugin_runtime_workspace_extension_runtime PRIVATE plugin_runtime_extensions WorkbenchHost::ConfigKernel
+target_link_libraries(plugin_runtime_workspace_extension_runtime PRIVATE plugin_runtime_extensions
     WorkbenchHost::ConfigSession WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
 if(WIN32)
     target_sources(plugin_runtime_workspace_extension_runtime PRIVATE winhttp_exchange.cpp)
@@ -60,7 +63,7 @@ if(BUILD_TESTING)
     plugin_runtime_target_defaults(plugin_runtime_workspace_online_tests)
     target_include_directories(plugin_runtime_workspace_online_tests PRIVATE "${extension_contracts}" "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(plugin_runtime_workspace_online_tests PRIVATE plugin_runtime_workspace_extension_runtime
-        WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
+        WorkbenchHost::HostCatalog WorkbenchHost::HostWorkspace WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
     add_dependencies(plugin_runtime_workspace_online_tests plugin_runtime_catalog_fixture_next
         plugin_runtime_catalog_parallel_fixture plugin_runtime_workspace_extensions
         plugin_runtime_legacy_business_old plugin_runtime_legacy_business_next)
@@ -77,7 +80,7 @@ if(BUILD_TESTING)
     plugin_runtime_target_defaults(plugin_runtime_workspace_uninstall_tests)
     target_include_directories(plugin_runtime_workspace_uninstall_tests PRIVATE "${extension_contracts}" "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(plugin_runtime_workspace_uninstall_tests PRIVATE plugin_runtime_workspace_extension_runtime
-        WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
+        WorkbenchHost::HostCatalog WorkbenchHost::HostWorkspace WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
     add_dependencies(plugin_runtime_workspace_uninstall_tests plugin_runtime_catalog_fixture plugin_runtime_catalog_fixture_next)
     add_test(NAME extensions.workspace_uninstall COMMAND plugin_runtime_workspace_uninstall_tests
         "${CMAKE_COMMAND}" "${WorkbenchHost_CMAKE_DIR}/WriteExtensionPackage.cmake"
@@ -87,7 +90,7 @@ if(BUILD_TESTING)
     add_executable(plugin_runtime_configured_desktop_tests tests/configured_desktop_test.cpp)
     plugin_runtime_target_defaults(plugin_runtime_configured_desktop_tests)
     target_include_directories(plugin_runtime_configured_desktop_tests PRIVATE "${extension_contracts}")
-    target_link_libraries(plugin_runtime_configured_desktop_tests PRIVATE PluginRuntime::Qt)
+    target_link_libraries(plugin_runtime_configured_desktop_tests PRIVATE WorkbenchHost::HostCatalog WorkbenchHost::HostWorkspace PluginRuntime::Qt)
     add_dependencies(plugin_runtime_configured_desktop_tests plugin_runtime_workspace_extensions plugin_runtime_catalog_fixture)
     add_test(NAME extensions.configured_default_desktop COMMAND plugin_runtime_configured_desktop_tests
         "$<TARGET_FILE:plugin_runtime_workspace_extensions>" "${CMAKE_COMMAND}"

@@ -1,5 +1,11 @@
 # Workspace Extensions
 
+## 2.0.0
+
+- Let the host own the catalog, workspace session, driver and registered runtimes. Reattach the manager without replaying the workspace.
+- Show the scope of an eligible update and reject stale confirmations before switching native versions.
+- Build against Workbench SDK 2.0.0 and contract 8.
+
 ## 1.1.0
 
 - Review required and optional companion packages when installing from a local directory or GitHub. Reuse compatible installations and publish selected packages together after the workspace accepts the changes.

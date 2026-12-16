@@ -1,8 +1,12 @@
+/** @file workspace_online_test.cpp
+ * @brief 使用隔离用户目录和受控发行响应测试管理器生命周期与事务边界。
+ */
 #include "github_releases.hpp"
 #include "workspace_extensions.hpp"
 #include "workspace_test_support.hpp"
 
 #include <plugin_runtime/kernel.hpp>
+#include <plugin_runtime/host/workspace.hpp>
 #include <plugin_runtime/loader/qt_store.hpp>
 #include <plugin_runtime/loader/session.hpp>
 #include <QCryptographicHash>
@@ -36,11 +40,13 @@ const QString currentPlatformNotes = QStringLiteral("## Platform 0.3.1\n\n- Curr
 const QString candidatePlatformNotes = QStringLiteral("## Platform 0.4.0\n\n- New Workbench changes.");
 const QByteArray installer = "PluginRuntime installer download fixture\n";
 
+/** @brief 计算归档内容的十六进制摘要。 */
 QString sha256(const QByteArray& bytes)
 {
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
 }
 
+/** @brief 读取完整的预置归档内容。 */
 QByteArray read(const QString& path)
 {
     QFile file(path);
@@ -50,12 +56,14 @@ QByteArray read(const QString& path)
     return data;
 }
 
+/** @brief 写入测试文件并检查短写。 */
 void write(const QString& path, const QByteArray& bytes)
 {
     QFile file(path);
     expect(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(), "cannot write package fixture");
 }
 
+/** @brief 调用 SDK 提供的打包程序并返回生成内容。 */
 QByteArray pack(const QStringList& args, const QString& descriptor, const QString& package, QStringList options = {})
 {
     options << QStringLiteral("-DPACKAGE_JSON=") + descriptor << QStringLiteral("-DOUTPUT=") + package
@@ -68,6 +76,7 @@ QByteArray pack(const QStringList& args, const QString& descriptor, const QStrin
     return read(package);
 }
 
+/** @brief 生成可选带发行来源的语言包。 */
 QByteArray languagePackage(const QStringList& args, const QDir& directory, const QString& version, bool withSource = true)
 {
     const auto descriptor = directory.filePath("language-fixture.json");
@@ -84,12 +93,14 @@ QByteArray languagePackage(const QStringList& args, const QDir& directory, const
     return pack(args, descriptor, package);
 }
 
+/** @brief 预装角色的当前记录与更新归档。 */
 struct BundleFixture {
     extensions::Package current;
     QString nextVersion;
     QByteArray archive;
 };
 
+/** @brief 构造带受信来源的预装角色候选。 */
 BundleFixture bundledPackage(const QStringList& args, const QDir& directory, const QString& library,
                              const QString& origin, int repositoryId, bool withMessages)
 {
@@ -116,20 +127,21 @@ BundleFixture bundledPackage(const QStringList& args, const QDir& directory, con
     return {std::move(installed), version, std::move(bytes)};
 }
 
+/** @brief 首次确认更新源所需的业务包样本。 */
 struct BusinessFixture {
     QByteArray legacy, next, foreign;
 };
 
+/** @brief 为同一模块构造不同来源的双版本归档。 */
 BusinessFixture businessPackages(const QStringList& args, const QDir& directory)
 {
     const auto build = [&](const QString& library, const QString& file, const QString& origin = {}, int originId = 0) {
         const auto descriptor = directory.filePath(QStringLiteral("business-fixture.json"));
         QJsonObject package{{"formatVersion", 2}, {"kind", "business"}, {"name", "Business fixture"}, {"publisher", "Test"}};
         QStringList options{QStringLiteral("-DLIBRARY=") + library};
-        if (!origin.isEmpty()) {
+        options << QStringLiteral("-DWORKBENCH_VERSION=") + workbenchVersion << QStringLiteral("-DWORKBENCH_CONTRACT=1");
+        if (!origin.isEmpty())
             package.insert("updateSource", QJsonObject{{"repository", origin}, {"repositoryId", originId}});
-            options << QStringLiteral("-DWORKBENCH_VERSION=") + workbenchVersion << QStringLiteral("-DWORKBENCH_CONTRACT=1");
-        }
         write(descriptor, QJsonDocument(package).toJson());
         return pack(args, descriptor, directory.filePath(file), options);
     };
@@ -138,9 +150,12 @@ BusinessFixture businessPackages(const QStringList& args, const QDir& directory)
             build(args[7], QStringLiteral("foreign-business.pluginpkg"), foreignBusinessRepository, 5043)};
 }
 
+/** @brief 以确定性响应模拟仓库、发行与资产下载。 */
 class GitHubFixture {
 public:
+    /** @brief 创建空的模拟仓库。 */
     GitHubFixture() = default;
+    /** @brief 按包声明加入发行来源与下载资产。 */
     void publish(const extensions::Package& package, const QByteArray& bytes)
     {
         const auto& origin = *package.updateSource;
@@ -150,6 +165,7 @@ public:
              {"workbenchContract", "1"}, {"platform", "windows-x64"}});
         addJson(api(origin.repository) + "/releases", QJsonDocument(QJsonArray{candidate}));
     }
+    /** @brief 预置多种来源、身份冲突和平台候选。 */
     GitHubFixture(const QByteArray& first, const QByteArray& next, const QByteArray& legacy,
                   const BundleFixture& bundle, const BundleFixture& parallel, const BundleFixture& incomplete,
                   const BusinessFixture& business)
@@ -198,6 +214,7 @@ public:
         heldArchive_ = bundle.current.updateSource->repository + "/releases/download/v" + bundle.nextVersion + "/bundled.pluginpkg";
     }
 
+    /** @brief 提供用于测试请求、取消和进度的传输入口。 */
     github::HttpGet transport()
     {
         return [this](const QUrl& url, const QByteArray& accept, qint64, const github::Cancelled& stop,
@@ -237,22 +254,26 @@ public:
     std::atomic_int platformMetadataRequests{0};
 
 private:
+    /** @brief 构造仓库的 API 地址。 */
     static QString api(const QString& repo)
     {
         return QStringLiteral("https://api.github.com/repos/") + repo.mid(QStringLiteral("https://github.com/").size());
     }
 
+    /** @brief 拼装带版本标记、资产和变更说明的发行响应。 */
     static QJsonObject release(const QString& tag, const QJsonArray& assets, const QString& markdown = {})
     {
         return {{"tag_name", tag}, {"draft", false}, {"prerelease", false}, {"immutable", true},
                 {"body", markdown}, {"assets", assets}};
     }
 
+    /** @brief 为指定地址登记 JSON 响应。 */
     void addJson(const QString& endpoint, const QJsonDocument& json)
     {
         routes_.insert(endpoint.toLower(), json.toJson(QJsonDocument::Compact));
     }
 
+    /** @brief 固定测试仓库的数字身份。 */
     void addRepository(const QString& repo, int id)
     {
         addJson(api(repo), QJsonDocument(QJsonObject{
@@ -261,6 +282,7 @@ private:
         }));
     }
 
+    /** @brief 返回已登记资产的元数据。 */
     QJsonObject addAsset(const QString& repo, const QString& tag, const QString& name, const QByteArray& bytes)
     {
         const auto url = repo + "/releases/download/" + tag + '/' + name;
@@ -269,6 +291,7 @@ private:
                 {"digest", QStringLiteral("sha256:") + sha256(bytes)}, {"browser_download_url", url}};
     }
 
+    /** @brief 创建指定工作台版本的语言包发行记录。 */
     QJsonObject addLanguage(const QString& repo, const QString& version, const QByteArray& bytes,
                             const QString& sdkVersion, const QString& contract)
     {
@@ -276,6 +299,7 @@ private:
             {"workbenchVersion", sdkVersion}, {"workbenchContract", contract}, {"platform", "any"}});
     }
 
+    /** @brief 创建带安装器的平台发行记录。 */
     QJsonObject addPlatform(const QString& version, const QString& notes)
     {
         const auto tag = QStringLiteral("v") + version;
@@ -287,6 +311,7 @@ private:
         return release(tag, {descriptor, addAsset(platformRepository, tag, "distribution", installer)}, notes);
     }
 
+    /** @brief 登记插件归档和对应的发行描述。 */
     QJsonObject addPackage(const QString& repo, const QString& version, const QString& name,
                            const QByteArray& bytes, QJsonObject descriptor)
     {
@@ -304,8 +329,10 @@ private:
     QString heldArchive_;
 };
 
+/** @brief 记录界面收到的分段传输进度。 */
 class Progress {
 public:
+    /** @brief 返回收集下载进度的回调。 */
     ui::ExtensionProgress observer()
     {
         return [this](qint64 received, qint64 total) {
@@ -315,6 +342,7 @@ public:
         };
     }
 
+    /** @brief 检查报告的总字节数与最终进度。 */
     void verify(qint64 bytes) const
     {
         expect(onOwner_ && samples_.size() >= 3 && initial_ == 0 && samples_.back().first == bytes,
@@ -332,6 +360,7 @@ private:
     std::vector<std::pair<qint64, qint64>> samples_;
 };
 
+/** @brief 验证管理器的发行来源、更新确认和并发下载约束。 */
 void verify(const QByteArray& first, const QByteArray& next, const QByteArray& legacy,
             const BundleFixture& bundle, const BundleFixture& parallel, const BundleFixture& incomplete,
             const BusinessFixture& business)
@@ -341,7 +370,7 @@ void verify(const QByteArray& first, const QByteArray& next, const QByteArray& l
     auto scheduler = std::make_shared<qt::QtScheduler>();
     auto kernel = std::make_shared<Kernel>(scheduler);
     auto inputs = std::make_shared<workbench::WorkspaceInputs>();
-    inputs->kernel = kernel;
+    inputs->catalog = std::make_shared<extensions::Catalog>();
     inputs->scheduler = scheduler;
     inputs->closing = [] { return false; };
     inputs->selected = [] { return QString{}; };
@@ -391,11 +420,7 @@ void verify(const QByteArray& first, const QByteArray& next, const QByteArray& l
     auto session = require(kernel->services().find<workbench::WorkspaceExtensionSession>({workbench::workspaceSessionKey}));
     workbench::ExtensionControlsHandle controls;
     require(service.withService([&](const auto& handle) { controls = handle; }));
-    const auto installed = [&] {
-        QVector<extensions::Package> items;
-        require(session.withService([&](const auto& active) { items = require(active.installed()); }));
-        return items;
-    };
+    const auto installed = [&] { return require(inputs->catalog->installed()); };
     const auto stars = [&](const QString& id) {
         std::optional<Result<qint64>> count;
         require(*wait(session.invoke([&](auto& active) {
@@ -663,9 +688,12 @@ void verify(const QByteArray& first, const QByteArray& next, const QByteArray& l
     require(scheduler->close());
 }
 
+/** @brief 模拟首次清单保存失败，后续写入实际文件。 */
 class LinkedWriter final : public loader::IConfigurationWriter {
 public:
+    /** @brief 绑定当前测试工作区。 */
     explicit LinkedWriter(const QString& file) : writer(file) {}
+    /** @brief 仅第一次拒绝提交，随后保留版本校验。 */
     Task<loader::ConfigurationFileCommit> commit(std::shared_ptr<const loader::ValidatedCandidate> target,
                                                 loader::ConfigurationFileVersion expected) override
     {
@@ -679,6 +707,7 @@ public:
     loader::QtConfigurationWriter writer;
 };
 
+/** @brief 验证联装回滚及恢复管理器后工作区实例与修订保持不变。 */
 void verifyLinked(const QStringList& args, const QDir& directory)
 {
     GitHubFixture server;
@@ -706,20 +735,24 @@ void verifyLinked(const QStringList& args, const QDir& directory)
     const auto requiredPath = make(3), optionalPath = make(4);
     const auto primary = make(7, {link(requiredPath, false), link(optionalPath, true)});
     const auto root = require(extensions::Catalog::preview(primary));
-    extensions::Catalog catalog;
+    const auto hostCatalog = std::make_shared<extensions::Catalog>();
+    auto& catalog = *hostCatalog;
+    auto protection = std::make_unique<workbench::WorkspacePurgeRegistry>(QDir(extensions::Catalog::defaultRoot()).filePath("uninstall"));
+    require(protection->enter());
+    require(catalog.recover(directory.filePath("linked.yaml")));
     expect(!catalog.install(primary, root.packageHash).hasValue() && require(catalog.installed()).isEmpty(),
            "single install cannot bypass the required companion");
 
     auto scheduler = std::make_shared<qt::QtScheduler>();
     auto kernel = std::make_shared<Kernel>(scheduler);
     auto inputs = std::make_shared<workbench::WorkspaceInputs>();
-    inputs->kernel = kernel;
+    inputs->catalog = hostCatalog;
     inputs->scheduler = scheduler;
     inputs->closing = [] { return false; };
     inputs->selected = [] { return QString{}; };
     inputs->requested = [] { return Result<QString>::success({}); };
     inputs->workbenchContract = QStringLiteral("1");
-    inputs->loadQt = [kernel](const extensions::Package& package, extensions::ExtensionSource) {
+    const auto load = [kernel](const extensions::Package& package, extensions::ExtensionSource) {
         const auto plugin = kernel->registerPlugin(package.pluginId.toStdString(), [](Context) { return completedTask(); });
         if (!plugin.hasValue()) return Result<workbench::LoadedWorkspaceRuntime>::failure(plugin.error());
         return Result<workbench::LoadedWorkspaceRuntime>::success({plugin.value(), {}});
@@ -731,7 +764,8 @@ void verifyLinked(const QStringList& args, const QDir& directory)
     const auto runtime = require(kernel->registerPlugin(contract.id, [github](Context context) {
         return workbench::activateWorkspaceExtensions(std::move(context), github);
     }, contract.dependencies, contract.outputs));
-    require(*wait(require(kernel->mount(runtime)).ready()));
+    auto managerInstance = require(kernel->mount(runtime));
+    require(*wait(managerInstance.ready()));
     auto service = require(kernel->services().find<workbench::WorkspaceExtensionSession>({workbench::workspaceSessionKey}));
     std::shared_ptr<ui::ExtensionControls> controls;
     const auto path = directory.filePath("linked.yaml");
@@ -739,16 +773,14 @@ void verifyLinked(const QStringList& args, const QDir& directory)
     write(path, empty);
     const auto source = require(loader::parseConfiguration(empty.toStdString()));
     const auto writer = std::make_shared<LinkedWriter>(path);
-    std::shared_ptr<loader::ConfigurationSession> session;
-    require(service.withService([&](auto& workspace) {
-        workspace.prepare(source, {});
-        controls = workspace.controls();
-        session = std::make_shared<loader::ConfigurationSession>(scheduler, workspace.driver(), writer,
-            require(loader::readConfigurationFile(path)));
-    }));
+    const auto workspaceHost = std::make_shared<workbench::HostWorkspace>(scheduler, kernel, inputs->catalog,
+                                                                           std::move(protection), load);
+    require(workspaceHost->open(source, {}, writer, require(loader::readConfigurationFile(path))));
+    const auto session = workspaceHost->session();
+    require(service.withService([&](auto& manager) { controls = manager.controls(); }));
     const auto accepted = require(session->apply(require(session->preview(empty.toStdString()))));
     expect(require(*wait(accepted.settled)).outcome == loader::PlanOutcome::Applied, "initial empty workspace");
-    require(service.withService([&](auto& workspace) { workspace.bindSession(session); }));
+    require(service.withService([&](auto& workspace) { workspace.bindWorkspace(workspaceHost); }));
 
     const auto requiredBytes = read(requiredPath);
     write(requiredPath, "wrong");
@@ -787,6 +819,27 @@ void verifyLinked(const QStringList& args, const QDir& directory)
     require(*wait(controls->installReviewed(reuse)));
     expect(require(catalog.installed()).size() == 3 && require(session->snapshot()).coordinator.running.size() == 3,
            "optional package joins existing workspace without duplicate instances");
+    // 真实管理器退役后，旧入口必须失效，重挂只能绑定宿主先前的会话。
+    const auto before = require(session->snapshot()).coordinator;
+    const auto previous = controls;
+    require(service.withService([](auto& manager) { expect(manager.canDetach(), "settled manager can leave"); }));
+    expect(require(*wait(managerInstance.stop())).quiescent, "manager shutdown must finish");
+    expect(!previous->list().hasValue(), "retired controls must be rejected");
+    expect(require(session->snapshot()).coordinator.running.size() == 3, "business is still running");
+    const auto next = require(kernel->remount(managerInstance));
+    require(*wait(next.ready()));
+    const auto restored = require(kernel->services().find<workbench::WorkspaceExtensionSession>({workbench::workspaceSessionKey}));
+    require(restored.withService([&](auto& manager) {
+        manager.bindWorkspace(workspaceHost);
+        controls = manager.controls();
+    }));
+    expect(controls != previous && require(controls->outputSources()).size() == 3, "single resident catalog on rebind");
+    const auto after = require(session->snapshot()).coordinator;
+    expect(workspaceHost->session() == session && before.desiredRevision == after.desiredRevision &&
+           before.running.size() == after.running.size(), "manager cannot replace workspace state");
+    for (std::size_t i = 0; i < before.running.size(); ++i)
+        expect(before.running[i].instance == after.running[i].instance && before.running[i].epoch == after.running[i].epoch,
+               "manager restart must not rebuild a running business instance");
     require(*wait(session->close()));
     expect(require(*wait(kernel->close())).quiescent, "linked workspace closes");
     require(input.retire());
@@ -794,6 +847,7 @@ void verifyLinked(const QStringList& args, const QDir& directory)
     require(scheduler->close());
 }
 
+/** @brief 按入口参数选择联装或在线更新场景。 */
 void run(const QStringList& args)
 {
     expect(args.size() == 8 || args.size() == 9, "missing SDK package writer or native fixture");
@@ -817,6 +871,7 @@ void run(const QStringList& args)
 }
 }
 
+/** @brief 建立 Qt 应用并报告失败原因。 */
 int main(int argc, char** argv)
 {
     const QCoreApplication application(argc, argv);
