@@ -20,27 +20,32 @@
 
 using plugin_runtime::extensions::Catalog;
 namespace {
+/** @brief 发布构建也要检查断言并保留失败原因。 */
 void expect(bool condition, const char* reason)
 {
     if (!condition) throw std::runtime_error(reason);
 }
+/** @brief 取得目录操作结果，失败时附上发生阶段。 */
 template<class T>
 T require(plugin_runtime::Result<T> result)
 {
     if (!result.hasValue()) throw std::runtime_error(result.error().phase + ": " + result.error().message);
     return std::move(result).value();
 }
+/** @brief 写入完整的测试文件，拒绝短写。 */
 void write(const QString& path, const QByteArray& bytes)
 {
     QFile file(path);
     expect(file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size(), "write failed");
 }
+/** @brief 按原始字节读取归档、索引或工作区，保留换行差异。 */
 QByteArray read(const QString& path)
 {
     QFile file(path);
     expect(file.open(QIODevice::ReadOnly), "read failed");
     return file.readAll();
 }
+/** @brief 在隔离目录中运行打包工具，出错时报告标准错误。 */
 void run(const QString& program, const QStringList& args, const QString& cwd)
 {
     QProcess process;
@@ -49,6 +54,7 @@ void run(const QString& program, const QStringList& args, const QString& cwd)
     expect(process.waitForFinished(30000), "CMake timed out");
     if (process.exitCode() != 0) throw std::runtime_error(process.readAllStandardError().toStdString());
 }
+/** @brief 检查发布来源、实际下载仓库及确认时的版本约束。 */
 void remoteSources(const QStringList& args, const QDir& dir)
 {
     using plugin_runtime::extensions::UpdateSource;
@@ -86,6 +92,7 @@ void remoteSources(const QStringList& args, const QDir& dir)
     expect(require(catalog.install(newer, candidate.packageHash, candidate.moduleId, review.packageHash, approved)).version == "1.1.0",
            "confirmed update from approved repository succeeds");
 }
+/** @brief 以语言包验证共享资源、索引发布、断电恢复和撤销。 */
 void languagePackages(const QStringList& args, const QDir& dir)
 {
     const auto metadata = dir.filePath("language-package.json");
@@ -165,7 +172,7 @@ void languagePackages(const QStringList& args, const QDir& dir)
         newer, newerPreview.packageHash, german.moduleId, german.packageHash, {}, {}, false};
     auto candidate = require(catalog.prepareLinkedInstall({review}));
     const auto candidateData = candidate.packages.first().resourcePath;
-    require(candidate.bindWorkspace(target.toStdString()));
+    require(candidate.bindWorkspace(target.toStdString(), {}));
     expect(read(indexPath) == indexBytes && require(catalog.installed()).first().packageHash == german.packageHash,
            "uncommitted index is invisible");
     expect(!candidate.commit().hasValue(), "do not publish before saving the matching workspace");
@@ -181,7 +188,7 @@ void languagePackages(const QStringList& args, const QDir& dir)
     require(cancelled.abort());
     expect(!cancelled.commit().hasValue() && read(indexPath) == indexBytes, "cancel releases the writer without publishing");
     auto accepted = require(restarted.prepareLinkedInstall({review}));
-    require(accepted.bindWorkspace(target.toStdString()));
+    require(accepted.bindWorkspace(target.toStdString(), {}));
     write(workspace, target);
     require(accepted.commit());
     expect(!accepted.commit().hasValue() && require(restarted.installed()).first().packageHash == newerPreview.packageHash,
@@ -266,6 +273,7 @@ void languagePackages(const QStringList& args, const QDir& dir)
         R"({"extensions.available":"Disponible %1"})", "org.pluginruntime.workspace.extensions");
     expect(!Catalog::preview(insertedArgument).hasValue(), "reject parameters added to a message without arguments");
 }
+/** @brief 使用临时目录测试完整的安装、版本切换、修复与卸载。 */
 void test(const QStringList& args)
 {
     QTemporaryDir temp;
@@ -545,6 +553,7 @@ void test(const QStringList& args)
     expect(require(catalog.installed()).isEmpty(), "remove missing artifact");
 }
 }
+/** @brief 装入测试消息目录，向 CTest 报告首个失败。 */
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);

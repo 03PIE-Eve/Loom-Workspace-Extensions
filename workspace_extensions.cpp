@@ -1368,7 +1368,8 @@ Task<void> WorkspaceExtensions::removeWorkspaceReferences(std::shared_ptr<const 
 Task<void> WorkspaceExtensions::applyAndCommit(std::shared_ptr<const loader::ValidatedCandidate> original,
                                               const loader::ParsedConfiguration& target,
                                               std::function<Result<void>(WorkspaceExtensions&)> commit, bool requireApplied,
-                                              std::function<Result<void>(WorkspaceExtensions&)> beforeRollback)
+                                              std::function<Result<void>(WorkspaceExtensions&)> beforeRollback,
+                                              std::function<Result<void>()> discard)
 {
     const auto workspace = this->workspace();
     const auto accepted = checked(workspace->apply(target));
@@ -1376,7 +1377,7 @@ Task<void> WorkspaceExtensions::applyAndCommit(std::shared_ptr<const loader::Val
     const auto task = reply.task();
     saveAfterReconcile(accepted, requireApplied).thenOn(inputs_.scheduler, [weak = weak_from_this(), workspace, original = std::move(original),
                                                           revision = accepted.revision, commit = std::move(commit), reply,
-                                                          beforeRollback = std::move(beforeRollback)]
+                                                          beforeRollback = std::move(beforeRollback), discard = std::move(discard)]
                                                          (const Result<void>& saved) {
         const auto self = weak.lock();
         if (!self || !self->owner_.identity().hasValue() || self->inputs_.closing() || self->workspace_.lock() != workspace) {
@@ -1402,9 +1403,20 @@ Task<void> WorkspaceExtensions::applyAndCommit(std::shared_ptr<const loader::Val
             });
         };
         try {
-            rollback().thenOn(self->inputs_.scheduler, [reply, failure = result.error()](const Result<void>& restored) {
-                reply.reject(restored.hasValue() ? failure : restored.error());
-            });
+            // 持有撤销入口直到回滚结算，避免工作区仍为新版本时提前释放目录写锁。
+            rollback().thenOn(self->inputs_.scheduler,
+                [reply, failure = result.error(), discard](const Result<void>& restored) {
+                    if (!restored.hasValue()) {
+                        reply.reject(restored.error());
+                        return;
+                    }
+                    auto error = failure;
+                    if (discard) {
+                        const auto aborted = discard();
+                        if (!aborted.hasValue()) error.causes.push_back(aborted.error());
+                    }
+                    reply.reject(std::move(error));
+                });
         } catch (const StartupError& error) {
             reply.reject(error.detail);
         }
@@ -1595,8 +1607,8 @@ Task<void> WorkspaceExtensions::installLinked(const ui::ExtensionPreview& review
             if (live != resident.end() && !matchesRunningPackage(live->second.package, *it)) continue;
             target.emplace(configureInstalled(*it, *target, *desired, Activation::AfterInstall));
         }
-        checked(prepared.bindWorkspace(target->normalizedYaml()));
-        return applyAndCommit(std::move(desired), *target, publish, false, restore);
+        checked(prepared.bindWorkspace(target->normalizedYaml(), desired->source().normalizedYaml()));
+        return applyAndCommit(std::move(desired), *target, publish, false, restore, std::move(prepared.abort));
     } catch (const StartupError&) {
         checked(restore(*this));
         throw;

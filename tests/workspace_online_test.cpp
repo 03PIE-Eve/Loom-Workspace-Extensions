@@ -21,6 +21,9 @@
 #include <algorithm>
 #include <atomic>
 #include <iostream>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 namespace {
 using namespace plugin_runtime;
@@ -816,6 +819,26 @@ void verifyLinked(const QStringList& args, const QDir& directory)
     expect(!wait(controls->installReviewed(local))->hasValue(), "stale review cannot overwrite the new selection");
     const auto reuse = require(*wait(controls->preview(primary)));
     expect(reuse.companions.front().reuse && !reuse.companions.back().reuse, "reuse compatible installed companion");
+#ifdef Q_OS_WIN
+    {
+        // 只禁止替换索引，工作区仍可正常写入新目标和回滚目标。
+        const auto storage = QDir(extensions::Catalog::defaultRoot());
+        const auto index = storage.filePath("extensions.json");
+        const auto beforeIndex = read(index);
+        const auto beforeWorkspace = read(path);
+        const auto handle = CreateFileW(reinterpret_cast<LPCWSTR>(index.utf16()), GENERIC_READ,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        expect(handle != INVALID_HANDLE_VALUE, "cannot hold the installation index");
+        const auto release = qScopeGuard([handle] { CloseHandle(handle); });
+        const auto blocked = wait(controls->installReviewed(reuse));
+        expect(!blocked->hasValue() && blocked->error().code == ErrorCode::ConfigIo && writer->attempts == 4,
+               "an index publish failure must save both the new and the restored target");
+        expect(read(index) == beforeIndex && read(path) == beforeWorkspace && !storage.exists("catalog.pending.json") &&
+               require(catalog.installed()).size() == 2 && require(session->snapshot()).coordinator.running.size() == 2,
+               "completed rollback must release the journal before a retry");
+    }
+#endif
     require(*wait(controls->installReviewed(reuse)));
     expect(require(catalog.installed()).size() == 3 && require(session->snapshot()).coordinator.running.size() == 3,
            "optional package joins existing workspace without duplicate instances");

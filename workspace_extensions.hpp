@@ -120,11 +120,12 @@ private:
     Task<void> installLinked(const ui::ExtensionPreview& review, const extensions::Package& root,
                              std::shared_ptr<const loader::ValidatedCandidate> desired,
                              std::optional<QString> verifiedLegacyHash);
-    /** @brief 保存目标后提交目录，失败且修订仍匹配时恢复原工作区。 */
+    /** @brief 提交失败且修订仍匹配时，先撤销新增定义，待工作区恢复后再丢弃安装事务。 */
     Task<void> applyAndCommit(std::shared_ptr<const loader::ValidatedCandidate> original,
                               const loader::ParsedConfiguration& target,
                               std::function<Result<void>(WorkspaceExtensions&)> commit, bool requireApplied,
-                              std::function<Result<void>(WorkspaceExtensions&)> beforeRollback = {});
+                              std::function<Result<void>(WorkspaceExtensions&)> beforeRollback = {},
+                              std::function<Result<void>()> discard = {});
     /** @brief 按启用意图复用或登记同代定义，并生成配置目标。 */
     loader::ParsedConfiguration configureInstalled(const extensions::Package& package,
         const loader::ParsedConfiguration& source, const loader::ValidatedCandidate& target, Activation action);
