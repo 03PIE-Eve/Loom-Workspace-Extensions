@@ -2,7 +2,7 @@
 
 Workspace Extensions reviews local and GitHub Release packages and provides workspace and display-language actions. The Workbench host owns the installed catalog, registered runtimes and configuration session. Stopping the manager invalidates its controls. A new manager binds to the same workspace without replaying the initial configuration.
 
-For a single business or service package, an update can replace a resident runtime when both versions declare `replaceWhenIdle`. The preview records the affected runtime and configuration state through a host fingerprint. The manager rejects an outdated confirmation and requests a new preview. If the host declines replacement, the manager leaves the installed version intact.
+For a single business or service package, a newer version can replace a resident runtime when both versions declare `replaceWhenIdle` and agree on identity, source, contract and state transfer. Selecting an older local version takes effect on restart. The preview records the affected runtime and configuration state through a host fingerprint. The manager rejects an outdated confirmation and requests a new preview. If the host declines replacement, the manager leaves the installed version intact.
 
 [Companion installation](docs/linked-installation.md) uses the selected package's `companions` metadata. Place local packages in the same folder. Online previews check each companion's immutable GitHub release against its declared module, repository ID, version range and Workbench contract. Each installed package retains an independent lifecycle.
 

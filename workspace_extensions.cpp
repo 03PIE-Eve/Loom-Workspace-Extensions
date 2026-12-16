@@ -893,12 +893,14 @@ Result<ui::ExtensionPreview> WorkspaceExtensions::reviewPackage(const QString& p
     }
     if (!package.companions.empty() && (official || !workspacePackage(package)))
         return Output::failure(unavailable(workspaceText("extensions.protectedOrMissingExtensionIdentity")));
-    if (!official && !companion && package.companions.empty() && package.lifecycle == "replaceWhenIdle" &&
-        (package.kind == "business" || package.kind == "service")) {
+    if (!official && !companion) {
         const auto current = residents();
         const auto live = current.find(package.moduleId);
-        if (live != current.end() && !live->second.package.packageHash.isEmpty() &&
-            live->second.package.lifecycle == "replaceWhenIdle" && live->second.package.sha256 != package.sha256) {
+        const auto mode = live == current.end() ? InstalledUpdateMode::OnRestart :
+            installedUpdateMode(live->second.package, package, inputs_.workbenchContract);
+        if (mode == InstalledUpdateMode::Conflict)
+            return Output::failure(unavailable(workspaceText("github.updateDoesNotMatch")));
+        if (mode == InstalledUpdateMode::WhenIdle) {
             if (review.installedHash != live->second.package.packageHash)
                 return Output::failure(unavailable(workspaceText("extensions.theInstalledVersionChangedAfterPreviewReview")));
             if (!inputs_.previewInstalled || !inputs_.replaceInstalled)
