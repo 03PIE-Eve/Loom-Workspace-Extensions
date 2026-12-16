@@ -1,6 +1,10 @@
+/** @file workspace_uninstall_test.cpp
+ * @brief 验证工作区安装审阅、混合启用状态、卸载与回滚。
+ */
 #include "workspace_extensions.hpp"
 #include "workspace_test_support.hpp"
 #include <plugin_runtime/kernel.hpp>
+#include <plugin_runtime/host/workspace.hpp>
 #include <plugin_runtime/loader/qt_store.hpp>
 #include <plugin_runtime/loader/session.hpp>
 #include <QFile>
@@ -18,28 +22,34 @@ using ui::ExtensionAction;
 const QString missingId = QStringLiteral("extension/fixture.absent");
 const QString protectedId = QStringLiteral("org.example.protected");
 
+/** @brief 写入完整测试数据，短写时使测试失败。 */
 void write(const QString& path, const QByteArray& bytes)
 {
     QFile file(path);
     expect(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(), "cannot write fixture");
 }
 
+/** @brief 由真实动态库打包声明支持空闲换代的候选。 */
 QString package(const QStringList& args, const QDir& directory, int library)
 {
     const auto metadata = directory.filePath("fixture.json");
-    write(metadata, R"({"formatVersion":2,"kind":"business","name":"Uninstall fixture","publisher":"Test","defaultConfig":{"generation":"fresh"}})");
+    write(metadata, R"({"formatVersion":2,"kind":"business","name":"Uninstall fixture","publisher":"Test","lifecycle":"replaceWhenIdle","defaultConfig":{"generation":"fresh"}})");
     const auto output = directory.filePath(QStringLiteral("fixture-%1.pluginpkg").arg(library));
     QProcess cmake;
-    cmake.start(args[1], {"-DLIBRARY=" + args[library], "-DPACKAGE_JSON=" + metadata, "-DOUTPUT=" + output, "-P", args[2]});
+    cmake.start(args[1], {"-DWORKBENCH_CONTRACT=1", "-DWORKBENCH_VERSION=0.3.1",
+                         "-DLIBRARY=" + args[library], "-DPACKAGE_JSON=" + metadata, "-DOUTPUT=" + output, "-P", args[2]});
     expect(cmake.waitForFinished(30000), "fixture packaging timed out");
     if (cmake.exitStatus() != QProcess::NormalExit || cmake.exitCode() != 0)
         throw std::runtime_error(cmake.readAllStandardError().toStdString());
     return output;
 }
 
+/** @brief 可模拟保存失败，也可在保存过程中注入并发安装。 */
 class Writer final : public loader::IConfigurationWriter {
 public:
+    /** @brief 使用测试工作区的实际文件作为提交目标。 */
     explicit Writer(const QString& path) : writer_(path) {}
+    /** @brief 只对下次提交注入指定故障或回调。 */
     Task<loader::ConfigurationFileCommit> commit(std::shared_ptr<const loader::ValidatedCandidate> target,
                                                 loader::ConfigurationFileVersion expected) override
     {
@@ -58,14 +68,20 @@ private:
     loader::QtConfigurationWriter writer_;
 };
 
+/** @brief 判断管理界面能否请求卸载。 */
 bool offersRemoval(const ui::ExtensionItem& item)
 {
     return std::find(item.actions.begin(), item.actions.end(), ExtensionAction::Uninstall) != item.actions.end();
 }
 
+/** @brief 在同一宿主中验证确认指纹、事务失败与卸载后的配置保留策略。 */
 void verify(const QString& firstPath, const QString& nextPath, const QDir& directory)
 {
-    extensions::Catalog catalog;
+    const auto owner = std::make_shared<extensions::Catalog>();
+    auto& catalog = *owner;
+    auto protection = std::make_unique<workbench::WorkspacePurgeRegistry>(QDir(extensions::Catalog::defaultRoot()).filePath("uninstall"));
+    require(protection->enter());
+    require(catalog.recover(directory.filePath("current.yaml")));
     const auto first = require(extensions::Catalog::preview(firstPath));
     const auto next = require(extensions::Catalog::preview(nextPath));
     expect(first.kind == "business" && first.moduleId == next.moduleId && first.pluginId == next.pluginId &&
@@ -75,12 +91,26 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
     const auto scheduler = std::make_shared<qt::QtScheduler>();
     const auto kernel = std::make_shared<Kernel>(scheduler);
     auto inputs = std::make_shared<workbench::WorkspaceInputs>();
-    inputs->kernel = kernel;
+    inputs->workbenchContract = QStringLiteral("1");
+    inputs->catalog = owner;
     inputs->scheduler = scheduler;
     inputs->closing = [] { return false; };
     inputs->selected = [] { return QString{}; };
     inputs->requested = [] { return Result<QString>::success({}); };
-    inputs->loadQt = [kernel](const extensions::Package& package, extensions::ExtensionSource) {
+    ui::ExtensionImpact impact{QStringLiteral("active-revision-1"), {QStringLiteral("active")}, true};
+    int submissions = 0;
+    inputs->previewInstalled = [&](const QString& id, const QString& archive) {
+        expect(id == first.moduleId && archive == next.packageHash, "unexpected replacement preview identity");
+        return Result<ui::ExtensionImpact>::success(impact);
+    };
+    inputs->replaceInstalled = [&](const extensions::ReviewedPackage& review, const QString& fingerprint) {
+        ++submissions;
+        expect(review.moduleId == first.moduleId && review.installedHash == first.packageHash &&
+               review.archiveHash == next.packageHash && fingerprint == impact.fingerprint,
+               "replacement lost reviewed identities or impact");
+        return failedTask(makeError(ErrorCode::ConfigConflict, "fixture refused replacement"));
+    };
+    const auto load = [kernel](const extensions::Package& package, extensions::ExtensionSource) {
         auto runtime = kernel->registerPlugin(package.pluginId.toStdString(), [](Context) { return completedTask(); });
         if (!runtime.hasValue()) return Result<workbench::LoadedWorkspaceRuntime>::failure(runtime.error());
         return Result<workbench::LoadedWorkspaceRuntime>::success({std::move(runtime).value(), {}});
@@ -106,9 +136,8 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
     require(*wait(require(kernel->mount(runtime)).ready()));
     const auto service = require(kernel->services().find<workbench::WorkspaceExtensionSession>({workbench::workspaceSessionKey}));
     std::shared_ptr<ui::ExtensionControls> controls;
-    std::shared_ptr<loader::KernelReconcileDriver> driver;
 
-    // Two installed references and a separate preexisting unresolved extension in one workspace.
+    // 两个已安装引用与一条尚未解析的旧引用共存。
     const auto source = QStringLiteral(
         "formatVersion: 1\n"
         "modules:\n"
@@ -132,17 +161,34 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
         require(otherWorkbench.remember(otherPath));
     }
     const auto writer = std::make_shared<Writer>(path);
-    require(service.withService([&](auto& instance) {
-        instance.prepare(target, {});
-        driver = instance.driver();
-        controls = instance.controls();
-    }));
-    const auto session = std::make_shared<loader::ConfigurationSession>(
-        scheduler, driver, writer, require(loader::readConfigurationFile(path)));
+    const auto workspaceHost = std::make_shared<workbench::HostWorkspace>(scheduler, kernel, inputs->catalog,
+                                                                            std::move(protection), load,
+                                                                            workbench::HostWorkspace::Log{}, inputs->bundled);
+    require(workspaceHost->open(target, {}, writer, require(loader::readConfigurationFile(path))));
+    const auto session = workspaceHost->session();
+    const auto driver = workspaceHost->driver();
+    require(service.withService([&](auto& manager) { controls = manager.controls(); }));
     const auto applied = require(session->apply(require(session->preview(source))));
     expect(require(*wait(applied.settled)).outcome == loader::PlanOutcome::Applied, "fixture workspace did not start");
-    require(service.withService([&](auto& instance) { instance.bindSession(session); }));
+    require(service.withService([&](auto& instance) { instance.bindWorkspace(workspaceHost); }));
     expect(require(session->snapshot()).coordinator.running.size() == 1, "active fixture instance is missing");
+
+    const auto stale = require(*wait(controls->preview(nextPath)));
+    expect(stale.impactFingerprint == impact.fingerprint && stale.affectedInstances == impact.instances &&
+           stale.waitingForIdle, "replacement preview did not include its impact and idle state");
+    auto changed = stale;
+    changed.affectedInstances.clear();
+    expect(!wait(controls->installReviewed(changed))->hasValue() && submissions == 0,
+           "altered affected instance list reached the host");
+    impact.fingerprint = QStringLiteral("active-revision-2");
+    expect(!wait(controls->installReviewed(stale))->hasValue() &&
+           !wait(controls->apply(ExtensionAction::Install, next.moduleId, nextPath, next.packageHash))->hasValue() &&
+           submissions == 0, "stale or unreviewed replacement reached the host");
+    const auto current = require(*wait(controls->preview(nextPath)));
+    impact.waitingForIdle = false;
+    expect(!wait(controls->installReviewed(current))->hasValue() && submissions == 1 &&
+           require(catalog.installed()).front().packageHash == first.packageHash,
+           "host rejection must not fall back to replacing installed files");
 
     const auto uninstall = [&](const QString& id, const QString& digest,
                                ExtensionAction action = ExtensionAction::UninstallAndRemoveWorkspaceConfig) {
@@ -186,8 +232,7 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
            require(session->snapshot()).coordinator.running.size() == 1,
            "catalog CAS failure must restore the saved workspace without replacing the newer package");
 
-    // Return the catalog to the exact version mapped by the fixture before testing its two
-    // uninstall and reinstall sequences in the same process.
+    // 恢复当前进程映射的版本，再执行两组卸载与重装操作。
     require(catalog.install(firstPath, first.packageHash, first.moduleId, next.packageHash));
     const auto reinstall = [&] {
         const auto review = require(*wait(controls->preview(firstPath)));
@@ -300,6 +345,7 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
 }
 }
 
+/** @brief 在隔离用户目录中创建双版本包并执行回归测试。 */
 int main(int argc, char** argv)
 {
     const QCoreApplication app(argc, argv);

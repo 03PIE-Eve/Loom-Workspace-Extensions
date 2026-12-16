@@ -1,3 +1,6 @@
+/** @file configured_desktop_test.cpp
+ * @brief 以宿主注入的目录验证可配置桌面和当前管理服务契约。
+ */
 #include "workspace_test_support.hpp"
 #include "github_account_service.hpp"
 
@@ -17,6 +20,7 @@ using namespace workspace_test;
 using ui::ExtensionAction;
 constexpr char workbenchContract[] = "2";
 
+/** @brief 检查默认桌面选择、语言覆盖和安装审阅约束。 */
 void verify(module::IQtPluginV1& factory, const QString& packagePath, const QString& undeclaredPath, bool hasDefault)
 {
     const QString configured = QStringLiteral("org.example.configured.desktop");
@@ -29,11 +33,11 @@ void verify(module::IQtPluginV1& factory, const QString& packagePath, const QStr
     auto scheduler = std::make_shared<qt::QtScheduler>();
     auto kernel = std::make_shared<Kernel>(scheduler);
     auto inputs = std::make_shared<workbench::WorkspaceInputs>();
+    inputs->catalog = std::make_shared<extensions::Catalog>();
     bool readablePreference = false;
     bool writablePreference = true;
     QString requested;
     int selections = 0;
-    inputs->kernel = kernel;
     inputs->scheduler = scheduler;
     inputs->closing = [] { return false; };
     inputs->workbenchContract = QLatin1String(workbenchContract);
@@ -149,6 +153,7 @@ void verify(module::IQtPluginV1& factory, const QString& packagePath, const QStr
     require(scheduler->close());
 }
 
+/** @brief 打包声明契约和未声明契约的两种桌面测试数据。 */
 void run(const QStringList& args)
 {
     expect(args.size() == 5, "missing packaged-test inputs");
@@ -186,6 +191,7 @@ void run(const QStringList& args)
 }
 }
 
+/** @brief 在独立用户目录执行动态管理器测试。 */
 int main(int argc, char** argv)
 {
     const QCoreApplication application(argc, argv);

@@ -1,3 +1,6 @@
+/** @file catalog_test.cpp
+ * @brief 按真实归档、安装索引和崩溃恢复约束验证目录操作。
+ */
 #include <plugin_runtime/extensions/catalog.hpp>
 #include "desktop_text.hpp"
 #include <QCoreApplication>
@@ -17,27 +20,32 @@
 
 using plugin_runtime::extensions::Catalog;
 namespace {
+/** @brief 发布构建也要检查断言并保留失败原因。 */
 void expect(bool condition, const char* reason)
 {
     if (!condition) throw std::runtime_error(reason);
 }
+/** @brief 取得目录操作结果，失败时附上发生阶段。 */
 template<class T>
 T require(plugin_runtime::Result<T> result)
 {
     if (!result.hasValue()) throw std::runtime_error(result.error().phase + ": " + result.error().message);
     return std::move(result).value();
 }
+/** @brief 写入完整的测试文件，拒绝短写。 */
 void write(const QString& path, const QByteArray& bytes)
 {
     QFile file(path);
     expect(file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size(), "write failed");
 }
+/** @brief 按原始字节读取归档、索引或工作区，保留换行差异。 */
 QByteArray read(const QString& path)
 {
     QFile file(path);
     expect(file.open(QIODevice::ReadOnly), "read failed");
     return file.readAll();
 }
+/** @brief 在隔离目录中运行打包工具，出错时报告标准错误。 */
 void run(const QString& program, const QStringList& args, const QString& cwd)
 {
     QProcess process;
@@ -46,6 +54,7 @@ void run(const QString& program, const QStringList& args, const QString& cwd)
     expect(process.waitForFinished(30000), "CMake timed out");
     if (process.exitCode() != 0) throw std::runtime_error(process.readAllStandardError().toStdString());
 }
+/** @brief 检查发布来源、实际下载仓库及确认时的版本约束。 */
 void remoteSources(const QStringList& args, const QDir& dir)
 {
     using plugin_runtime::extensions::UpdateSource;
@@ -83,6 +92,7 @@ void remoteSources(const QStringList& args, const QDir& dir)
     expect(require(catalog.install(newer, candidate.packageHash, candidate.moduleId, review.packageHash, approved)).version == "1.1.0",
            "confirmed update from approved repository succeeds");
 }
+/** @brief 以语言包验证共享资源、索引发布、断电恢复和撤销。 */
 void languagePackages(const QStringList& args, const QDir& dir)
 {
     const auto metadata = dir.filePath("language-package.json");
@@ -152,6 +162,43 @@ void languagePackages(const QStringList& args, const QDir& dir)
         !resources.exists(newerPreview.sha256 + ".json") && read(german.resourcePath) == messages &&
         read(indexPath) == indexBytes, "failed catalog publish removes only the new unreferenced language resource");
 
+    // 同一目录的另一宿主可读已确认版本。配置写入和索引发布间中断时保留两代文件。
+    const auto workspace = dir.filePath("session.yaml");
+    const QByteArray baseline = "# baseline\nformatVersion: 1\nplugins: []\n";
+    const QByteArray target = "# target\nformatVersion: 1\nplugins: []\n";
+    write(workspace, baseline);
+    require(catalog.recover(workspace));
+    const plugin_runtime::extensions::ReviewedPackage review{
+        newer, newerPreview.packageHash, german.moduleId, german.packageHash, {}, {}, false};
+    auto candidate = require(catalog.prepareLinkedInstall({review}));
+    const auto candidateData = candidate.packages.first().resourcePath;
+    require(candidate.bindWorkspace(target.toStdString(), {}));
+    expect(read(indexPath) == indexBytes && require(catalog.installed()).first().packageHash == german.packageHash,
+           "uncommitted index is invisible");
+    expect(!candidate.commit().hasValue(), "do not publish before saving the matching workspace");
+    write(workspace, target);
+    candidate.retainForRecovery();
+    Catalog restarted(dir.filePath("language catalog"));
+    expect(!candidate.commit().hasValue() && !restarted.collectRetired().hasValue() &&
+           !restarted.remove(german.moduleId, german.packageHash).hasValue() &&
+           QFileInfo::exists(candidateData) && read(german.resourcePath) == messages, "pending operation pins both versions");
+    require(restarted.recover(workspace));
+    expect(read(workspace) == baseline && read(indexPath) == indexBytes, "old index selects the exact old configuration");
+    auto cancelled = require(restarted.prepareLinkedInstall({review}));
+    require(cancelled.abort());
+    expect(!cancelled.commit().hasValue() && read(indexPath) == indexBytes, "cancel releases the writer without publishing");
+    auto accepted = require(restarted.prepareLinkedInstall({review}));
+    require(accepted.bindWorkspace(target.toStdString(), {}));
+    write(workspace, target);
+    require(accepted.commit());
+    expect(!accepted.commit().hasValue() && require(restarted.installed()).first().packageHash == newerPreview.packageHash,
+           "a completed operation cannot be replayed");
+    require(restarted.recover(workspace));
+    expect(read(workspace) == target, "confirmed index preserves the new configuration");
+
+    // 为后续损坏资源测试恢复原始快照。
+    write(indexPath, indexBytes);
+    write(german.resourcePath, messages);
     // A matching digest protects the bytes, but the stored data must still satisfy the translation contract.
     const QByteArray incompatible = R"({"org.pluginruntime.desktop":{"settings.title":42}})";
     const auto incompatibleHash = QString::fromLatin1(QCryptographicHash::hash(incompatible, QCryptographicHash::Sha256).toHex());
@@ -226,6 +273,7 @@ void languagePackages(const QStringList& args, const QDir& dir)
         R"({"extensions.available":"Disponible %1"})", "org.pluginruntime.workspace.extensions");
     expect(!Catalog::preview(insertedArgument).hasValue(), "reject parameters added to a message without arguments");
 }
+/** @brief 使用临时目录测试完整的安装、版本切换、修复与卸载。 */
 void test(const QStringList& args)
 {
     QTemporaryDir temp;
@@ -453,6 +501,8 @@ void test(const QStringList& args)
            "reject stale uninstall as a conflict");
     pinned.close();
     require(Catalog(root).installed());
+    expect(QFileInfo::exists(active.manifestPath), "read-only snapshot leaves retired files intact");
+    require(catalog.collectRetired());
     expect(!QFileInfo::exists(active.manifestPath), "reclaim unpinned old bytes");
     const auto reselected = require(catalog.install(first, preview.packageHash, upgraded.moduleId));
     const auto selected = require(Catalog(root).installed()).first();
@@ -503,6 +553,7 @@ void test(const QStringList& args)
     expect(require(catalog.installed()).isEmpty(), "remove missing artifact");
 }
 }
+/** @brief 装入测试消息目录，向 CTest 报告首个失败。 */
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
