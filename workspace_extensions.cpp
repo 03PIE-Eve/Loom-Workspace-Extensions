@@ -855,26 +855,16 @@ Result<ui::ExtensionPreview> WorkspaceExtensions::reviewPackage(const QString& p
     }
     if (!package.companions.empty() && (official || !workspacePackage(package)))
         return Output::failure(unavailable(workspaceText("extensions.protectedOrMissingExtensionIdentity")));
-    if (!official && !companion) {
-        const auto current = residents();
-        const auto live = current.find(package.moduleId);
-        const auto mode = live == current.end() ? InstalledUpdateMode::OnRestart :
-            installedUpdateMode(live->second.package, package, inputs_.workbenchContract);
-        if (mode == InstalledUpdateMode::Conflict)
-            return Output::failure(unavailable(workspaceText("github.updateDoesNotMatch")));
-        if (!review.installedHash.isEmpty() && mode == InstalledUpdateMode::WhenIdle) {
-            if (review.installedHash != live->second.package.packageHash)
-                return Output::failure(unavailable(workspaceText("extensions.theInstalledVersionChangedAfterPreviewReview")));
-            const auto access = workspace_.lock();
-            if (!access) return Output::failure(unavailable(workspaceText("extensions.workspaceClosed")));
-            WorkspaceChange change{host::Action::Update, package.moduleId, review.installedHash};
-            change.candidate = package;
-            change.packages.push_back({path, review.sha256, package.moduleId, review.installedHash, {}, {}, false});
-            auto previewImpact = access->preview(change);
-            if (!previewImpact.hasValue()) return Output::failure(previewImpact.error());
-            auto impact = std::move(previewImpact).value();
-            if (impact.fingerprint.isEmpty())
-                return Output::failure(unavailable(workspaceText("extensions.packageChangedSincePreview")));
+    if (!official && !companion && !review.installedHash.isEmpty() && workspacePackage(package)) {
+        const auto access = workspace_.lock();
+        if (!access) return Output::failure(unavailable(workspaceText("extensions.workspaceClosed")));
+        WorkspaceChange change{host::Action::Update, package.moduleId, review.installedHash};
+        change.candidate = package;
+        change.packages.push_back({path, review.sha256, package.moduleId, review.installedHash, {}, {}, false});
+        auto planned = access->preview(change);
+        if (!planned.hasValue()) return Output::failure(planned.error());
+        auto& impact = planned.value();
+        if (impact.mode == host::ApplyMode::WhenIdle) {
             review.impactFingerprint = std::move(impact.fingerprint);
             review.affectedInstances = std::move(impact.instances);
             review.waitingForIdle = impact.waitingForIdle;
@@ -1188,7 +1178,9 @@ std::vector<ExtensionItem> WorkspaceExtensions::inventory() const
             item.missing = state.missingFile || state.unavailable;
             item.pending = state.update == host::UpdateState::RestartRequired;
             if (item.pending) {
-                item.state = plugin_runtime::workspaceText("extensions.installedRestartToReplace").arg(package.version, live->second.package.version);
+                item.state = state.runningVersion
+                    ? workspaceText("extensions.installedRestartToReplace").arg(package.version, QString::fromStdString(*state.runningVersion))
+                    : workspaceText("extensions.takesEffectAfterRestart");
                 item.actions.push_back(A::Restart);
             } else if (item.missing) {
                 item.state = plugin_runtime::workspaceText("extensions.repairRequired");
