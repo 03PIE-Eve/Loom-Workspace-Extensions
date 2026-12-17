@@ -1,7 +1,7 @@
 /** @file configured_desktop_test.cpp
  * @brief 以宿主注入的目录验证可配置桌面和当前管理服务契约。
  */
-#include "workspace_test_support.hpp"
+#include "workspace_host_fixture.hpp"
 #include "github_account_service.hpp"
 
 #include <plugin_runtime/kernel.hpp>
@@ -33,7 +33,10 @@ void verify(module::IQtPluginV1& factory, const QString& packagePath, const QStr
     auto scheduler = std::make_shared<qt::QtScheduler>();
     auto kernel = std::make_shared<Kernel>(scheduler);
     auto inputs = std::make_shared<workbench::WorkspaceInputs>();
-    inputs->catalog = std::make_shared<extensions::Catalog>();
+    QTemporaryDir workspaceDirectory;
+    expect(workspaceDirectory.isValid(), "workspace directory unavailable");
+    const auto hostCatalog = std::make_shared<extensions::Catalog>();
+    inputs->catalog = hostCatalog;
     bool readablePreference = false;
     bool writablePreference = true;
     QString requested;
@@ -82,7 +85,16 @@ void verify(module::IQtPluginV1& factory, const QString& packagePath, const QStr
     require(service.withService([&](const auto& handle) { controls = handle; }));
 
     const auto workspace = require(kernel->services().find<workbench::WorkspaceExtensionSession>({workbench::workspaceSessionKey}));
+    workbench::WorkspacePolicy policy;
+    policy.releaseDesktop = [&](const QString& id) {
+        if (requested != id) return Result<void>::success();
+        if (!hasDefault) return Result<void>::failure(makeError(ErrorCode::ConfigConflict, "no desktop fallback"));
+        return inputs->select(configured);
+    };
+    const auto workspaceHost = emptyWorkspace(kernel, hostCatalog, *inputs, workspaceDirectory.filePath("desktop.yaml"),
+                                              std::move(policy));
     require(workspace.withService([&](auto& session) {
+        session.bindWorkspace(workspaceHost);
         auto* account = dynamic_cast<workbench::GitHubAccountService*>(&session);
         using State = workbench::GitHubAccountStatus::State;
         const auto expected = inputs->githubOAuthClientId.isEmpty() ? State::Unavailable : State::Disconnected;
@@ -147,6 +159,7 @@ void verify(module::IQtPluginV1& factory, const QString& packagePath, const QStr
         require(*uninstall(review.sha256));
     }
 
+    require(*wait(workspaceHost->session()->close()));
     expect(require(*wait(kernel->close())).quiescent, "the workspace extension instance must shut down");
     require(inputProvider.retire());
     require(inputProvider.release());

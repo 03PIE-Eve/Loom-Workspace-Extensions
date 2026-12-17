@@ -36,7 +36,7 @@ add_library(plugin_runtime_workspace_extension_runtime STATIC
 plugin_runtime_target_defaults(plugin_runtime_workspace_extension_runtime)
 target_include_directories(plugin_runtime_workspace_extension_runtime PRIVATE "${extension_contracts}")
 target_link_libraries(plugin_runtime_workspace_extension_runtime PRIVATE plugin_runtime_extensions
-    WorkbenchHost::ConfigSession WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
+    PluginRuntime::Qt)
 if(WIN32)
     target_sources(plugin_runtime_workspace_extension_runtime PRIVATE winhttp_exchange.cpp)
     target_link_libraries(plugin_runtime_workspace_extension_runtime PRIVATE winhttp advapi32)
@@ -90,7 +90,8 @@ if(BUILD_TESTING)
     add_executable(plugin_runtime_configured_desktop_tests tests/configured_desktop_test.cpp)
     plugin_runtime_target_defaults(plugin_runtime_configured_desktop_tests)
     target_include_directories(plugin_runtime_configured_desktop_tests PRIVATE "${extension_contracts}")
-    target_link_libraries(plugin_runtime_configured_desktop_tests PRIVATE WorkbenchHost::HostCatalog WorkbenchHost::HostWorkspace PluginRuntime::Qt)
+    target_link_libraries(plugin_runtime_configured_desktop_tests PRIVATE WorkbenchHost::HostCatalog
+        WorkbenchHost::HostWorkspace WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
     add_dependencies(plugin_runtime_configured_desktop_tests plugin_runtime_workspace_extensions plugin_runtime_catalog_fixture)
     add_test(NAME extensions.configured_default_desktop COMMAND plugin_runtime_configured_desktop_tests
         "$<TARGET_FILE:plugin_runtime_workspace_extensions>" "${CMAKE_COMMAND}"

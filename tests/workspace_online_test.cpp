@@ -3,7 +3,7 @@
  */
 #include "github_releases.hpp"
 #include "workspace_extensions.hpp"
-#include "workspace_test_support.hpp"
+#include "workspace_host_fixture.hpp"
 
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/host/workspace.hpp>
@@ -373,7 +373,10 @@ void verify(const QByteArray& first, const QByteArray& next, const QByteArray& l
     auto scheduler = std::make_shared<qt::QtScheduler>();
     auto kernel = std::make_shared<Kernel>(scheduler);
     auto inputs = std::make_shared<workbench::WorkspaceInputs>();
-    inputs->catalog = std::make_shared<extensions::Catalog>();
+    QTemporaryDir workspaceDirectory;
+    expect(workspaceDirectory.isValid(), "workspace directory unavailable");
+    const auto hostCatalog = std::make_shared<extensions::Catalog>();
+    inputs->catalog = hostCatalog;
     inputs->scheduler = scheduler;
     inputs->closing = [] { return false; };
     inputs->selected = [] { return QString{}; };
@@ -467,6 +470,8 @@ void verify(const QByteArray& first, const QByteArray& next, const QByteArray& l
            checked.candidate && checked.candidate->version == "0.4.0" &&
            checked.candidateMarkdown == candidatePlatformNotes && server.platformMetadataRequests.load() > 0,
            "explicit platform discovery reads release Markdown for the installed and candidate versions");
+    const auto workspaceHost = emptyWorkspace(kernel, hostCatalog, *inputs, workspaceDirectory.filePath("online.yaml"));
+    require(session.withService([&](auto& manager) { manager.bindWorkspace(workspaceHost); }));
     const auto invalid = controls->availableUpdate(incomplete.current.moduleId);
     expect(invalid && invalid->version == incomplete.nextVersion, "the malformed archive has valid Release metadata");
     Progress invalidProgress;
@@ -682,6 +687,7 @@ void verify(const QByteArray& first, const QByteArray& next, const QByteArray& l
     require(*wait(controls->installReviewed(require(*wait(controls->previewGitHub(*knownSourceUpdate, {}, {}))))));
     expect(installed().front().updateSource == installed().front().downloadedFrom, "confirmation pins the existing authority");
 
+    require(*wait(workspaceHost->session()->close()));
     expect(require(*wait(kernel->close())).quiescent, "the workspace extension instance must shut down");
     expect(!QFileInfo::exists(stagedInstaller), "closing the workspace clears its installer lease");
     require(inputProvider.retire());
@@ -755,11 +761,8 @@ void verifyLinked(const QStringList& args, const QDir& directory)
     inputs->selected = [] { return QString{}; };
     inputs->requested = [] { return Result<QString>::success({}); };
     inputs->workbenchContract = QStringLiteral("1");
-    const auto load = [kernel](const extensions::Package& package, extensions::ExtensionSource) {
-        const auto plugin = kernel->registerPlugin(package.pluginId.toStdString(), [](Context) { return completedTask(); });
-        if (!plugin.hasValue()) return Result<workbench::LoadedWorkspaceRuntime>::failure(plugin.error());
-        return Result<workbench::LoadedWorkspaceRuntime>::success({plugin.value(), {}});
-    };
+    workbench::WorkspacePolicy policy;
+    policy.contract = inputs->workbenchContract;
     auto input = require(kernel->services().stage({workbench::workspaceInputsKey}, inputs));
     require(input.publish());
     const auto contract = workbench::workspaceExtensionsContract();
@@ -776,8 +779,9 @@ void verifyLinked(const QStringList& args, const QDir& directory)
     write(path, empty);
     const auto source = require(loader::parseConfiguration(empty.toStdString()));
     const auto writer = std::make_shared<LinkedWriter>(path);
-    const auto workspaceHost = std::make_shared<workbench::HostWorkspace>(scheduler, kernel, inputs->catalog,
-                                                                           std::move(protection), load);
+    const auto workspaceHost = std::make_shared<workbench::HostWorkspace>(scheduler, kernel, hostCatalog,
+        std::move(protection), fixtureLoader(kernel), workbench::HostWorkspace::Log{}, inputs->bundled,
+        extensions::Language{}, std::move(policy));
     require(workspaceHost->open(source, {}, writer, require(loader::readConfigurationFile(path))));
     const auto session = workspaceHost->session();
     require(service.withService([&](auto& manager) { controls = manager.controls(); }));

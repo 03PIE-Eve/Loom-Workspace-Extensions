@@ -32,8 +32,7 @@ class WorkspaceExtensions final : public WorkspaceExtensionSession,
 public:
     /** @brief 拷贝由宿主提供的能力，保留当前激活代的上下文用于鉴权。 */
     WorkspaceExtensions(Context owner, WorkspaceInputs inputs,
-                        std::shared_ptr<github::Releases> github,
-                        std::optional<ServiceRef<WorkspacePluginDataUninstall>> dataUninstall);
+                        std::shared_ptr<github::Releases> github);
     /** @brief 停止定时器，通知传输任务退出并等待工作线程结束。 */
     ~WorkspaceExtensions() override;
     /** @brief 返回仅在当前激活代可用的管理入口。 */
@@ -69,7 +68,6 @@ public:
     /** @brief 订阅账户变更，令牌释放时取消订阅。 */
     std::shared_ptr<void> observeGitHubAccount(std::function<void()> changed) override;
 private:
-    enum class Activation { AfterInstall, Enable, Disable };
     /** @brief 合并包元数据和当前语言资源。 */
     ui::ExtensionItem describe(const extensions::Package& package) const;
     /** @brief 以已安装版本、工作区意图与宿主驻留记录生成管理视图。 */
@@ -112,46 +110,12 @@ private:
     void installStateChanged(const QString& id);
     /** @brief 在宿主线程复核审阅结果并分派目录或工作区变更。 */
     Task<void> apply(ui::ExtensionAction action, const QString& id, const QString& path, const QString& digest,
-                     std::optional<QString> expectedInstalledHash,
-                     std::optional<extensions::UpdateSource> downloadedFrom = std::nullopt,
                      std::optional<QString> verifiedLegacyHash = std::nullopt,
                      const ui::ExtensionPreview* selection = nullptr);
-    /** @brief 按用户确认的配套选择暂存并提交整组安装。 */
-    Task<void> installLinked(const ui::ExtensionPreview& review, const extensions::Package& root,
-                             std::shared_ptr<const loader::ValidatedCandidate> desired,
-                             std::optional<QString> verifiedLegacyHash);
-    /** @brief 提交失败且修订仍匹配时，先撤销新增定义，待工作区恢复后再丢弃安装事务。 */
-    Task<void> applyAndCommit(std::shared_ptr<const loader::ValidatedCandidate> original,
-                              const loader::ParsedConfiguration& target,
-                              std::function<Result<void>(WorkspaceExtensions&)> commit, bool requireApplied,
-                              std::function<Result<void>(WorkspaceExtensions&)> beforeRollback = {},
-                              std::function<Result<void>()> discard = {});
-    /** @brief 按启用意图复用或登记同代定义，并生成配置目标。 */
-    loader::ParsedConfiguration configureInstalled(const extensions::Package& package,
-        const loader::ParsedConfiguration& source, const loader::ValidatedCandidate& target, Activation action);
     /** @brief 检查当前管理器代次并临时取得工作区入口。 */
     std::shared_ptr<WorkspaceAccess> workspace() const;
     /** @brief 仅读取宿主运行事实，工作区装配前为空。 */
     std::map<QString, WorkspaceResident> residents() const;
-    /** @brief 保留待重启换代的原实例，只调整可用定义。 */
-    Task<void> updateInstances(const extensions::Package& package, Activation action);
-    /** @brief 通过宿主工作区接受目标并等待协调结果。 */
-    Task<void> reconcile(const loader::ParsedConfiguration& desired);
-    /** @brief 仅保存指定修订，按调用方要求检查全部实例是否就绪。 */
-    Task<void> saveAfterReconcile(const loader::AcceptedTarget& accepted, bool requireApplied = false);
-    /** @brief 删除指定模块的引用，保存成功后执行可选目录操作。 */
-    Task<void> removeWorkspaceReferences(std::shared_ptr<const loader::ValidatedCandidate> original,
-                                         const std::string& plugin, const std::string& alias,
-                                         std::function<Result<void>(WorkspaceExtensions&)> commit = {},
-                                         bool requireApplied = false);
-    /** @brief 撤销定义并尝试卸载，目录失败则恢复定义。 */
-    Result<void> unregisterWorkspacePackage(const extensions::Package& package, const QString& digest, const std::string& alias,
-                                            const std::function<Result<void>()>& remove = {});
-    /** @brief 确认宿主支持删除该安装包的数据，且已知工作区范围可追踪。 */
-    bool canDeleteData(const extensions::Package& package) const;
-    /** @brief 在卸载时核验关联工作区、配置与插件清理能力。 */
-    Task<void> uninstallAndDeleteData(const extensions::Package& package, const QString& digest,
-                                     std::shared_ptr<const loader::ValidatedCandidate> desired);
     /** @brief 通过宿主按需查找当前日志服务。 */
     void writeLog(std::string text, ui::OutputLevel level, ui::OutputDiagnostic diagnostic) const;
     /** @brief 向仍有效的弱订阅发送刷新通知。 */
@@ -161,8 +125,7 @@ private:
     Context owner_;
     WorkspaceInputs inputs_;
     std::weak_ptr<WorkspaceAccess> workspace_;
-    std::shared_ptr<extensions::ICatalog> catalog_;
-    std::optional<ServiceRef<WorkspacePluginDataUninstall>> dataUninstall_;
+    std::shared_ptr<const extensions::ICatalog> catalog_;
     std::shared_ptr<ui::ExtensionControls> controls_;
     std::vector<std::weak_ptr<std::function<void()>>> observers_;
     bool applying_ = false;

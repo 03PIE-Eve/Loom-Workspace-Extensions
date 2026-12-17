@@ -3,6 +3,8 @@
   "extensions.defaultInstallFailed": "Could not install the default extension package %1.",
   "extensions.anAbsoluteExtensionDirectoryIsRequired": "An absolute extension directory is required.",
   "extensions.anUpdateCannotChangeTheExtensionS": "An update cannot change the extension's plugin ID or kind.",
+  "extensions.activationFailed": "Activation failed",
+  "extensions.waitingForDependencies": "Waiting for dependencies",
   "extensions.available": "Available",
   "extensions.cannotAtomicallyPublishTheExtensionCatalog": "Cannot atomically publish the extension catalog.",
   "extensions.cannotCreateAPrivatePackageStagingDirectory": "Cannot create a private package staging directory.",
