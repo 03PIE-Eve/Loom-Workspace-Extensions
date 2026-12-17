@@ -1,5 +1,10 @@
 # Workspace Extensions
 
+## 2.1.0
+
+- Submit all seven workspace actions to the host. Show installation, enablement, running version, update progress and resource state from the same snapshot.
+- Use the private inputs.v8 and session.v5 bindings from Workbench SDK 2.1.0. Install this package with Loom 2.1.0.
+
 ## 2.0.0
 
 - Let the host own the catalog, workspace session, driver and registered runtimes. Reattach the manager without replaying the workspace.
