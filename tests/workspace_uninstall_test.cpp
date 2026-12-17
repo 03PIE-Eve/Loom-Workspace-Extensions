@@ -2,7 +2,7 @@
  * @brief 验证工作区安装审阅、混合启用状态、卸载与回滚。
  */
 #include "workspace_extensions.hpp"
-#include "workspace_test_support.hpp"
+#include "workspace_host_fixture.hpp"
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/host/workspace.hpp>
 #include <plugin_runtime/loader/qt_store.hpp>
@@ -97,23 +97,15 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
     inputs->closing = [] { return false; };
     inputs->selected = [] { return QString{}; };
     inputs->requested = [] { return Result<QString>::success({}); };
-    ui::ExtensionImpact impact{QStringLiteral("active-revision-1"), {QStringLiteral("active")}, true};
     int submissions = 0;
-    inputs->previewInstalled = [&](const QString& id, const QString& archive) {
-        expect(id == first.moduleId && archive == next.packageHash, "unexpected replacement preview identity");
-        return Result<ui::ExtensionImpact>::success(impact);
-    };
-    inputs->replaceInstalled = [&](const extensions::ReviewedPackage& review, const QString& fingerprint) {
+    workbench::WorkspacePolicy policy;
+    policy.contract = inputs->workbenchContract;
+    policy.replace = [&](const extensions::ReviewedPackage& review, const host::OperationPreview& preview) {
         ++submissions;
         expect(review.moduleId == first.moduleId && review.installedHash == first.packageHash &&
-               review.archiveHash == next.packageHash && fingerprint == impact.fingerprint,
-               "replacement lost reviewed identities or impact");
-        return failedTask(makeError(ErrorCode::ConfigConflict, "fixture refused replacement"));
-    };
-    const auto load = [kernel](const extensions::Package& package, extensions::ExtensionSource) {
-        auto runtime = kernel->registerPlugin(package.pluginId.toStdString(), [](Context) { return completedTask(); });
-        if (!runtime.hasValue()) return Result<workbench::LoadedWorkspaceRuntime>::failure(runtime.error());
-        return Result<workbench::LoadedWorkspaceRuntime>::success({std::move(runtime).value(), {}});
+               review.archiveHash == next.packageHash && preview.affected.size() == 1 &&
+               preview.request.mode == host::ApplyMode::WhenIdle, "replacement lost reviewed identities or impact");
+        return Result<host::Execution>::failure(makeError(ErrorCode::ConfigConflict, "fixture refused replacement"));
     };
     extensions::Package protectedPackage;
     protectedPackage.moduleId = protectedId;
@@ -123,12 +115,13 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
 
     auto provider = require(kernel->services().stage({workbench::workspaceInputsKey}, inputs));
     require(provider.publish());
-    auto dataUninstall = std::make_shared<workbench::WorkspacePluginDataUninstall>();
-    dataUninstall->canDeleteLocalData = [&](const extensions::Package& current) {
+    std::function<Result<void>(const extensions::Package&, const QStringList&)> cleanup;
+    policy.deleteLocalData = [&](const extensions::Package& current, const QStringList& configs) {
+        return cleanup(current, configs);
+    };
+    policy.canDeleteLocalData = [&](const extensions::Package& current) {
         return Result<bool>::success(current.moduleId == first.moduleId && current.packageHash == first.packageHash);
     };
-    auto purgeProvider = require(kernel->services().stage({workbench::workspaceDataUninstallKey}, dataUninstall));
-    require(purgeProvider.publish());
     const auto contract = workbench::workspaceExtensionsContract();
     const auto runtime = require(kernel->registerPlugin(contract.id, [](Context context) {
         return workbench::activateWorkspaceExtensions(std::move(context));
@@ -161,9 +154,9 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
         require(otherWorkbench.remember(otherPath));
     }
     const auto writer = std::make_shared<Writer>(path);
-    const auto workspaceHost = std::make_shared<workbench::HostWorkspace>(scheduler, kernel, inputs->catalog,
-                                                                            std::move(protection), load,
-                                                                            workbench::HostWorkspace::Log{}, inputs->bundled);
+    const auto workspaceHost = std::make_shared<workbench::HostWorkspace>(scheduler, kernel, owner,
+        std::move(protection), fixtureLoader(kernel), workbench::HostWorkspace::Log{}, inputs->bundled,
+        extensions::Language{}, std::move(policy));
     require(workspaceHost->open(target, {}, writer, require(loader::readConfigurationFile(path))));
     const auto session = workspaceHost->session();
     const auto driver = workspaceHost->driver();
@@ -174,18 +167,19 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
     expect(require(session->snapshot()).coordinator.running.size() == 1, "active fixture instance is missing");
 
     const auto stale = require(*wait(controls->preview(nextPath)));
-    expect(stale.impactFingerprint == impact.fingerprint && stale.affectedInstances == impact.instances &&
-           stale.waitingForIdle, "replacement preview did not include its impact and idle state");
+    expect(!stale.impactFingerprint.isEmpty() && stale.affectedInstances.size() == 1 &&
+           !stale.waitingForIdle, "replacement preview did not include its impact and idle state");
     auto changed = stale;
     changed.affectedInstances.clear();
     expect(!wait(controls->installReviewed(changed))->hasValue() && submissions == 0,
            "altered affected instance list reached the host");
-    impact.fingerprint = QStringLiteral("active-revision-2");
+    const auto refreshed = require(workspaceHost->apply(target));
+    expect(require(*wait(refreshed.settled)).outcome == loader::PlanOutcome::Applied &&
+           refreshed.revision != applied.revision, "preview must cover the actual workspace revision");
     expect(!wait(controls->installReviewed(stale))->hasValue() &&
            !wait(controls->apply(ExtensionAction::Install, next.moduleId, nextPath, next.packageHash))->hasValue() &&
            submissions == 0, "stale or unreviewed replacement reached the host");
     const auto current = require(*wait(controls->preview(nextPath)));
-    impact.waitingForIdle = false;
     expect(!wait(controls->installReviewed(current))->hasValue() && submissions == 1 &&
            require(catalog.installed()).front().packageHash == first.packageHash,
            "host rejection must not fall back to replacing installed files");
@@ -296,7 +290,7 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
     write(dataPath, "fake private plugin data");
     int cleanupCalls = 0;
     bool failCleanup = true;
-    dataUninstall->deleteLocalData = [&](const extensions::Package& current, const QStringList& configurations) {
+    cleanup = [&](const extensions::Package& current, const QStringList& configurations) {
         expect(current.moduleId == first.moduleId && current.packageHash == first.packageHash,
                "cleanup must receive the exact reviewed package identity");
         expect(require(session->snapshot()).coordinator.running.empty(),
@@ -339,8 +333,6 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
     expect(require(*wait(kernel->close())).quiescent, "the fixture kernel must shut down");
     require(provider.retire());
     require(provider.release());
-    require(purgeProvider.retire());
-    require(purgeProvider.release());
     require(scheduler->close());
 }
 }
