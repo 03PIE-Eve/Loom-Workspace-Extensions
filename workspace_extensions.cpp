@@ -1193,17 +1193,14 @@ std::vector<ExtensionItem> WorkspaceExtensions::inventory() const
             } else if (item.missing) {
                 item.state = plugin_runtime::workspaceText("extensions.repairRequired");
             } else {
-                const bool failed = std::any_of(state.instances.begin(), state.instances.end(), [](const auto& instance) {
-                    return instance.state == InstanceState::Failed;
-                });
-                if (failed) item.state = workspaceText("extensions.activationFailed");
+                if (state.running == host::Running::Failed || state.canRecover) item.state = workspaceText("extensions.activationFailed");
                 else if (state.running == host::Running::Pending) item.state = workspaceText("extensions.waitingForDependencies");
                 else if (enabled && disabled) item.state = plugin_runtime::workspaceText("extensions.someInstancesEnabled");
                 else if (enabled) item.state = plugin_runtime::workspaceText("extensions.enabledInThisWorkspace");
                 else item.state = item.instances ? plugin_runtime::workspaceText("extensions.disabledInThisWorkspace") : plugin_runtime::workspaceText("extensions.installed");
                 if (!item.instances || disabled) item.actions.push_back(A::Enable);
-                if (failed && enabled && !state.blocked) item.actions.push_back(A::Recover);
-                if (state.canRecreate && state.runningVersion && !state.blocked) item.actions.push_back(A::Recreate);
+                if (state.canRecover) item.actions.push_back(A::Recover);
+                if (state.canRecreate) item.actions.push_back(A::Recreate);
                 if (live != resident.end()) item.actions.push_back(A::AddInstance);
                 if (item.instances) item.actions.push_back(A::Configure);
                 if (enabled) item.actions.push_back(A::Disable);
