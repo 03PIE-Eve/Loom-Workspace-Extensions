@@ -10,7 +10,7 @@ For a single business or service package, a newer version can replace a resident
 
 ## Build
 
-Use CMake 3.21 or later, Ninja, Qt 5.15.2 for MSVC x64, and an installed Workbench SDK 2.1.0 (bundle contract 8), built with the same MSVC version and Release configuration. In an x64 Visual Studio Developer PowerShell, set the two paths to your installations.
+Use CMake 3.21 or later, Ninja, Qt 5.15.2 for MSVC x64, and an installed Workbench SDK 2.2.0 (PluginRuntime SDK 1.0.0, bundle contract 9), built with the same MSVC version and Release configuration. In an x64 Visual Studio Developer PowerShell, set the two paths to your installations.
 
 ```powershell
 $env:PLUGIN_RUNTIME_WORKBENCH_SDK = 'D:/sdk/plugin_runtime-workbench'
@@ -34,7 +34,7 @@ Verify browser authorization and platform update checks with the intended host d
 
 ### Platform release identity
 
-Workbench contract 8 supplies the repository ID and stable distribution ID. The client reads and verifies a platform manifest identified by its release media type. It then locates the matching Windows installer by byte count and SHA-256 within the same immutable release. The platform and plugin entry points manage their own staging paths. Plugin packages carry their Workbench SDK version and contract.
+Workbench contract 9 supplies the repository ID and stable distribution ID. The client reads and verifies a platform manifest identified by its release media type. It then locates the matching Windows installer by byte count and SHA-256 within the same immutable release. The platform and plugin entry points manage their own staging paths. Plugin packages carry their Workbench SDK version and contract.
 
 Release discovery uses one metadata worker and shares GitHub caching and rate limits with the transfer workers. Up to three downloads can run concurrently, each in its own staging directory. Package review and installation return to the workbench owner thread. The launcher persists each reviewed bundled update and applies the staged set when the workbench restarts.
 
@@ -44,7 +44,7 @@ GitHub release and avatar workers use asynchronous WinHTTP requests. On cancella
 
 ## GitHub Release
 
-Use a tag matching the plugin version in `CMakeLists.txt`, such as `v2.1.0`. Attach `plugin_runtime_workspace_extensions.pluginpkg` and `plugin-release.json` from `build/msvc-release/bin/system/packages/` before publishing an immutable Release. The generated manifest records the exact archive digest and the installed Workbench SDK version and bundle contract. Keep both filenames as generated.
+Use a tag matching the plugin version in `CMakeLists.txt`, such as `v2.2.0`. Attach `plugin_runtime_workspace_extensions.pluginpkg` and `plugin-release.json` from `build/msvc-release/bin/system/packages/` before publishing an immutable Release. The generated manifest records the exact archive digest and the installed Workbench SDK version and bundle contract. Keep both filenames as generated.
 
 If you cannot upload from the build machine, run **Stage release assets** on `main` with the `plugin-release-assets` artifact ID and the ID of a draft targeting the same commit. The shared [Loom upload workflow](https://github.com/03PIE-Eve/Loom/blob/sdk-v2.0.0/.github/workflows/stage-release.yml) checks both attachments without granting write access to package builds. It leaves publication to the release owner.
 

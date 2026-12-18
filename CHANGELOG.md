@@ -1,5 +1,9 @@
 # Workspace Extensions
 
+## 2.2.0
+
+- Build the workspace extension manager with Workbench SDK 2.2.0, PluginRuntime SDK 1.0.0 and bundle contract 9.
+
 ## 2.1.0
 
 - Submit all seven workspace actions to the host. Show installation, enablement, running version, update progress and resource state from the same snapshot.
