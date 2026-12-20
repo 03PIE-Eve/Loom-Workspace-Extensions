@@ -1,5 +1,12 @@
 # Workspace Extensions
 
+## 2.2.1
+
+- Read only the remaining release bytes at the end of a download. A complete file can be verified even if the server leaves the connection open without a Content-Length header.
+- Give slow Windows connections more time to download GitHub release assets. Retry installer and plugin downloads up to twice on WinHTTP timeout 12002.
+- Discard partial data before each retry. Preserve cancellation, redirect checks, the overall time limit and size and SHA-256 verification.
+- Explain persistent timeouts and how to get the file manually. Keep Workbench SDK 2.2.0 and bundle contract 9.
+
 ## 2.2.0
 
 - Build the workspace extension manager with Workbench SDK 2.2.0, PluginRuntime SDK 1.0.0 and bundle contract 9.

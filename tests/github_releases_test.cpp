@@ -218,6 +218,78 @@ void compatibility()
     check(!throttled.hasValue() && throttled.error().code == ErrorCode::ConfigIo,
           "rate limits are reported without retrying the request");
 }
+void downloadTimeouts(const ReleaseAsset& installer)
+{
+    using Reply = Result<HttpResponse>;
+    QTemporaryDir stage;
+    check(stage.isValid(), "create installer staging directory");
+    const auto path = stage.filePath("installer.exe");
+    auto timeout = makeError(ErrorCode::ConfigIo, "fixture");
+    timeout.phase = requestTimeoutPhase;
+    int attempts = 0;
+    QUrl location;
+    const Releases client([&](const QUrl& url, const auto&, auto, const auto&, const Receive& receive,
+                              const auto&, const QByteArray& bearer) {
+        check(bearer.isEmpty(), "asset retries cannot carry the API credential");
+        if (url == installer.url) {
+            if (++attempts == 1) return Reply::failure(timeout);
+            location = QUrl(QStringLiteral("https://release-assets.githubusercontent.com/%1").arg(attempts));
+            return Reply::success({302, location});
+        }
+        check(url == location, "follow the fresh redirect on each attempt");
+        if (attempts == 2) {
+            check(receive("bad").hasValue(), "stage partial bytes from a stalled CDN");
+            return Reply::failure(timeout);
+        }
+        check(receive(contents).hasValue(), "write a fresh complete response");
+        return Reply::success({200});
+    }, {});
+    std::vector<qint64> progress;
+    const auto account = client.withCredentials("fixture", 42);
+    const auto recovered = account->download(installer, path, 1024, {}, [&](qint64 bytes, qint64) {
+        progress.push_back(bytes);
+    });
+    QFile file(path);
+    check(recovered.hasValue() && attempts == 3 && file.open(QIODevice::ReadOnly) && file.readAll() == contents,
+          "retry before headers and after a partial response with a fresh file and digest");
+    file.close();
+    check(progress == std::vector<qint64>{0, 0, 3, 0, contents.size()}, "reset byte progress on retry");
+
+    bool cancel = false;
+    attempts = 0;
+    const Releases stalled([&](const auto&, const auto&, auto, const auto&, const Receive& receive, const auto&) {
+        ++attempts;
+        check(receive("bad").hasValue(), "stage incomplete response");
+        return Reply::failure(timeout);
+    });
+    const auto exhausted = stalled.download(installer, path, 1024);
+    check(!exhausted.hasValue() && exhausted.error().phase == requestTimeoutPhase && attempts == 3 &&
+          file.open(QIODevice::ReadOnly) && file.readAll() == contents, "timeouts preserve the previous verified file");
+    file.close();
+    check(file.remove(), "clear the previous destination");
+    attempts = 0;
+    const auto cancelled = stalled.download(installer, path, 1024, [&] { return cancel; },
+        [&](qint64 bytes, qint64) { cancel = bytes > 0; });
+    check(!cancelled.hasValue() && cancelled.error().code == ErrorCode::OperationCancelled &&
+          attempts == 1 && !file.exists(), "cancellation wins a timeout race without retrying");
+
+    attempts = 0;
+    const Releases failed([&](const auto&, const auto&, auto, const auto&, const auto&, const auto&) {
+        ++attempts;
+        return Reply::failure(makeError(ErrorCode::ConfigIo, "Could not connect to GitHub. (12002)"));
+    });
+    check(!failed.download(installer, path, 1024).hasValue() && attempts == 1 && !file.exists(),
+          "ordinary I/O errors are terminal even when the text contains a timeout number");
+    attempts = 0;
+    const Releases invalid([&](const auto&, const auto&, auto, const auto&, const Receive& receive, const auto&) {
+        ++attempts;
+        check(receive(QByteArray(contents.size(), 'x')).hasValue(), "stage a wrong digest");
+        return Reply::success({200});
+    });
+    check(!invalid.download(installer, path, 1024).hasValue() && attempts == 1 && !file.exists(),
+          "digest failures must not retry or publish the installer");
+}
+
 void platformUpdates()
 {
     const QString tag = QStringLiteral("v1.10.0");
@@ -249,6 +321,7 @@ void platformUpdates()
           "resolve renamed installer and manifest by verified release identity");
     QTemporaryDir directory;
     const auto path = directory.filePath("installer.exe");
+    downloadTimeouts(*found.value());
     check(client.download(*found.value(), path, 1024).hasValue(), "download an extensionless installer");
     QFile saved(path);
     check(saved.open(QIODevice::ReadOnly) && saved.readAll() == contents, "commit only the declared bytes");
@@ -536,6 +609,53 @@ void concurrentMetadata()
           "concurrent callers must coalesce a REST request even when its response is not cacheable");
 }
 #ifdef Q_OS_WIN
+void recoverStalledDownload(ReleaseAsset asset)
+{
+    using namespace std::chrono_literals;
+    LoopbackHttpServer stalled;
+    LoopbackHttpServer healthy;
+    std::atomic<int> attempts{0};
+    std::promise<void> retried;
+    const Releases releases([&](const QUrl& url, const QByteArray& accept, qint64 limit, const Cancelled& stop,
+                                const Receive& receive, const QByteArray& etag, const QByteArray& bearer) {
+        const int attempt = ++attempts;
+        if (attempt == 2) retried.set_value();
+        auto& server = attempt == 1 ? stalled : healthy;
+        auto response = getReleaseResponse(server.url(url.path()), accept, limit, stop, receive, etag, bearer);
+        if (attempt == 1)
+            check(!response.hasValue() && response.error().phase == requestTimeoutPhase &&
+                  response.error().message.find("12002") != std::string::npos, "identify native WinHTTP timeout");
+        return response;
+    }, {});
+    QTemporaryDir stage;
+    check(stage.isValid(), "create timeout test directory");
+    const auto path = stage.filePath(asset.name);
+    const QByteArray prefix(64 * 1024, 'a');
+    const auto payload = prefix + 'b';
+    asset.size = payload.size();
+    asset.sha256 = QString::fromLatin1(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex());
+    std::promise<void> nearComplete;
+    auto download = std::async(std::launch::async, [&] {
+        return releases.download(asset, path, asset.size, {}, [&](qint64 bytes, qint64 total) {
+            if (attempts == 1 && bytes == total - 1) nearComplete.set_value();
+        });
+    });
+    check(stalled.receiveRequest().startsWith("GET "), "receive the first asset request");
+    const auto headers = "HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(asset.size) + "\r\n\r\n";
+    stalled.send(headers + prefix);
+    check(nearComplete.get_future().wait_for(5s) == std::future_status::ready, "stage all but the last byte");
+    auto retry = retried.get_future();
+    check(retry.wait_for(11s) == std::future_status::timeout, "allow a stall beyond the previous ten-second limit");
+    check(retry.wait_for(45s) == std::future_status::ready, "retry a timed-out WinHTTP read");
+    check(!QFile::exists(path) && healthy.receiveRequest().startsWith("GET "), "keep partial download private");
+    // 第二次传完声明的字节后保持连接，验证无需额外等待 EOF。
+    healthy.send("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + payload);
+    check(download.wait_for(5s) == std::future_status::ready, "stop reading at the verified release size");
+    QFile saved(path);
+    check(download.get().hasValue() && attempts == 2 && saved.open(QIODevice::ReadOnly) && saved.readAll() == payload,
+          "verify and commit the replacement bytes after a real WinHTTP timeout");
+}
+
 void cancelStalledDownload(ReleaseAsset asset)
 {
     using namespace std::chrono_literals;
@@ -619,6 +739,7 @@ int main(int argc, char** argv)
     const auto file = directory.filePath(QStringLiteral("plugin.pluginpkg"));
     const auto downloadedAsset = options.value().front();
 #ifdef Q_OS_WIN
+    recoverStalledDownload(downloadedAsset);
     cancelStalledDownload(downloadedAsset);
 #endif
     std::vector<qint64> progress;

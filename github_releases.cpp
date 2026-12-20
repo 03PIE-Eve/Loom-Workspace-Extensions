@@ -32,6 +32,8 @@ constexpr qint64 freshForMs = 30 * 1000;
 constexpr qint64 maxDescriptor = 16 * 1024;
 constexpr int maxRedirects = 5;
 constexpr int maxReleasePages = 3;
+constexpr int transferBudgetMs = 10 * 60 * 1000;
+constexpr int maxDownloadAttempts = 3;
 const QByteArray jsonMedia = "application/vnd.github+json";
 const QByteArray binaryMedia = "application/octet-stream";
 const QString platformManifestMedia = QStringLiteral("application/vnd.plugin-runtime.platform-release+json");
@@ -200,7 +202,9 @@ QString responseHeader(HINTERNET request, DWORD field, LPCWSTR name = WINHTTP_HE
 HttpResult winError(DWORD nativeCode)
 {
     if (nativeCode == ERROR_CANCELLED) return HttpResult::failure(cancelled());
-    auto error = failure("github.connectionFailed", ErrorCode::ConfigIo);
+    const bool timeout = nativeCode == ERROR_WINHTTP_TIMEOUT;
+    auto error = failure(timeout ? "github.requestTimedOut" : "github.connectionFailed", ErrorCode::ConfigIo);
+    if (timeout) error.phase = requestTimeoutPhase;
     error.message += " (" + std::to_string(nativeCode) + ")";
     return HttpResult::failure(std::move(error));
 }
@@ -213,7 +217,10 @@ HttpResult getReleaseResponse(const QUrl& url, const QByteArray& accept, qint64 
                               const QByteArray& bearer)
 {
     WinHttpExchange exchange(stop);
-    if (const auto error = exchange.open(url, L"PluginRuntime Releases/1", L"GET", 10000)) return winError(error);
+    constexpr WinHttpExchange::Timeouts metadata{5000, 10000};
+    constexpr WinHttpExchange::Timeouts asset{15000, 30000};
+    const auto timeouts = accept == binaryMedia ? asset : metadata;
+    if (const auto error = exchange.open(url, L"PluginRuntime Releases/1", L"GET", timeouts)) return winError(error);
     auto headers = QStringLiteral("Accept: %1\r\n").arg(QString::fromLatin1(accept));
     if (accept == jsonMedia) headers += QStringLiteral("X-GitHub-Api-Version: 2022-11-28\r\n");
     if (!ifNoneMatch.isEmpty()) headers += QStringLiteral("If-None-Match: %1\r\n").arg(QString::fromLatin1(ifNoneMatch));
@@ -246,12 +253,14 @@ HttpResult getReleaseResponse(const QUrl& url, const QByteArray& accept, qint64 
     if (accept == jsonMedia)
         response.links = responseHeader(request, WINHTTP_QUERY_CUSTOM, L"Link").toLatin1();
 
-    QDeadlineTimer deadline(10 * 60 * 1000);
+    QDeadlineTimer deadline(transferBudgetMs);
     qint64 received = 0;
     for (;;) {
         if (deadline.hasExpired()) return HttpResult::failure(failure("github.connectionFailed", ErrorCode::ConfigIo));
         DWORD bytes = 0;
-        if (const auto error = exchange.read(bytes)) return winError(error);
+        // 发行资产的长度已确定，尾块只读剩余字节，避免等连接关闭。元数据多读一字节判断越界。
+        const auto maximum = limit - received + (accept == binaryMedia ? 0 : 1);
+        if (const auto error = exchange.read(bytes, maximum)) return winError(error);
         if (bytes == 0) break;
         received += bytes;
         if (received > limit) return HttpResult::failure(failure("github.responseTooLarge"));
@@ -872,16 +881,26 @@ Result<void> Releases::download(const ReleaseAsset& asset, const QString& destin
     if (asset.size > maxBytes) return Result<void>::failure(failure("github.responseTooLarge"));
     if (isCancelled(stop)) return Result<void>::failure(cancelled());
 
-    QSaveFile file(destination);
-    if (!file.open(QIODevice::WriteOnly))
-        return Result<void>::failure(failure("github.cannotStageDownload", ErrorCode::ConfigIo));
-    const auto received = receiveAsset(get_, asset, maxBytes, stop, [&](const QByteArray& data) {
-        if (file.write(data) == data.size()) return Result<void>::success();
-        return Result<void>::failure(failure("github.cannotStageDownload", ErrorCode::ConfigIo));
-    }, progress);
-    if (!received.hasValue()) return received;
-    if (!file.commit())
-        return Result<void>::failure(failure("github.cannotStageDownload", ErrorCode::ConfigIo));
-    return Result<void>::success();
+    const QDeadlineTimer deadline(transferBudgetMs);
+    const auto interrupted = [&] { return isCancelled(stop) || deadline.hasExpired(); };
+    for (int attempt = 1; ; ++attempt) {
+        // 每次从已核验的发行 URL 重新获取重定向，暂存文件和摘要都从零开始。
+        QSaveFile file(destination);
+        if (!file.open(QIODevice::WriteOnly))
+            return Result<void>::failure(failure("github.cannotStageDownload", ErrorCode::ConfigIo));
+        const auto received = receiveAsset(get_, asset, maxBytes, interrupted, [&](const QByteArray& data) {
+            if (file.write(data) == data.size()) return Result<void>::success();
+            return Result<void>::failure(failure("github.cannotStageDownload", ErrorCode::ConfigIo));
+        }, progress);
+        if (isCancelled(stop)) return Result<void>::failure(cancelled());
+        if (deadline.hasExpired()) return Result<void>::failure(failure("github.requestTimedOut", ErrorCode::ConfigIo));
+        if (!received.hasValue()) {
+            if (received.error().phase == requestTimeoutPhase && attempt < maxDownloadAttempts) continue;
+            return received;
+        }
+        if (!file.commit())
+            return Result<void>::failure(failure("github.cannotStageDownload", ErrorCode::ConfigIo));
+        return Result<void>::success();
+    }
 }
 } // namespace plugin_runtime::github

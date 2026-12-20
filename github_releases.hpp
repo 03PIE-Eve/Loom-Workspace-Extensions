@@ -38,6 +38,9 @@ using Cancelled = std::function<bool()>;
 using Progress = std::function<void(qint64 received, qint64 total)>;
 using Receive = std::function<Result<void>(const QByteArray&)>;
 
+/** @brief 传输层的超时标记。调用方可区分超时和其他 I/O 失败，无需解析本地化消息。 */
+inline constexpr char requestTimeoutPhase[] = "github-releases.timeout";
+
 /** @brief 请求结果及缓存、重定向和限流信息。 */
 struct HttpResponse {
     int status = 0;
