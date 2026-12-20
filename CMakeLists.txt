@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(PluginRuntimeWorkspaceExtensions VERSION 2.2.1 LANGUAGES CXX)
+project(PluginRuntimeWorkspaceExtensions VERSION 2.2.2 LANGUAGES CXX)
 
 if(NOT PROJECT_IS_TOP_LEVEL)
     message(FATAL_ERROR "Build Workspace Extensions independently with the installed PluginRuntime Workbench SDK.")
@@ -13,7 +13,7 @@ if(MSVC AND PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX)
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "${PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX}")
 endif()
 
-find_package(WorkbenchHost 2.2.0 EXACT CONFIG REQUIRED)
+find_package(WorkbenchHost 2.2.7 EXACT CONFIG REQUIRED)
 if(NOT WorkbenchHost_BUNDLE_CONTRACT STREQUAL "9" OR NOT PluginRuntime_VERSION STREQUAL "1.0.0")
     message(FATAL_ERROR "This plugin requires Workbench contract 9 and PluginRuntime SDK 1.0.0")
 endif()

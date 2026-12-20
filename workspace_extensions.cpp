@@ -185,31 +185,7 @@ WorkspaceExtensions::WorkspaceExtensions(Context owner, WorkspaceInputs inputs,
                                         const ui::ExtensionPreview* selection = nullptr) {
         auto active = owner.identity();
         if (!active.hasValue()) return failedTask(active.error());
-        const auto instance = shared_from_this();
-        if (applying_ || (workspaceMutation_ && !workspaceMutation_->isReady()))
-            return failedTask(unavailable(workspaceText("extensions.workspaceChangesAreInProgressRetryWhen")));
-        // 在激活前向来源订阅者展示草稿，外层变更完成前拒绝嵌套写入。
-        QScopedValueRollback<bool> mutation(applying_, true);
-        try {
-            auto task = instance->apply(action, id, path, digest, std::move(verifiedLegacyHash), selection);
-            workspaceMutation_ = task;
-            task.thenOn(inputs_.scheduler, [weak = weak_from_this(), id, owner](const Result<void>& result) {
-                const auto current = weak.lock();
-                if (!current || !owner.identity().hasValue() || current->inputs_.closing()) return;
-                current->installStateChanged(id);
-                const auto text = result.hasValue() ? plugin_runtime::workspaceText("extensions.extensionActionCompleted")
-                                                    : plugin_runtime::workspaceText("extensions.extensionActionFailed");
-                current->writeLog(text.arg(id).toStdString(), result.hasValue() ? ui::OutputLevel::Info : ui::OutputLevel::Error,
-                                  {{}, result.hasValue() ? "EXTENSION_ACTION_COMPLETED" : "EXTENSION_ACTION_FAILED"});
-                current->notifyChanged();
-            });
-            return task;
-        } catch (const StartupError& error) {
-            instance->writeLog(plugin_runtime::workspaceText("extensions.theExtensionActionDidNotComplete").toStdString(),
-                               ui::OutputLevel::Error, {{}, "EXTENSION_ACTION_FAILED"});
-            instance->notifyChanged();
-            return failedTask(error.detail);
-        }
+        return shared_from_this()->mutate({id}, [&] { return apply(action, id, path, digest, std::move(verifiedLegacyHash), selection); });
     };
     controls_->apply = [submit](auto action, const QString& id, const QString& path, const QString& digest) {
         return submit(action, id, path, digest);
@@ -1060,6 +1036,58 @@ void WorkspaceExtensions::describeUpdate(ExtensionItem& item) const
     if (downloading != downloads_.end()) item.update = downloading->second;
     else if (release != releases_.end()) item.update = ui::ExtensionUpdate{release->second.version};
     if (item.update) item.actions.push_back(ExtensionAction::Update);
+}
+
+Task<void> WorkspaceExtensions::mutate(const QStringList& ids, const std::function<Task<void>()>& start)
+{
+    if (inputs_.closing()) return failedTask(unavailable(workspaceText("extensions.workspaceClosed")));
+    if (!canDetach()) return failedTask(unavailable(workspaceText("extensions.workspaceChangesAreInProgressRetryWhen")));
+    // 在激活前向来源订阅者展示草稿，外层变更完成前拒绝嵌套写入。
+    QScopedValueRollback<bool> mutation(applying_, true);
+    try {
+        auto task = start();
+        workspaceMutation_ = task;
+        task.thenOn(inputs_.scheduler, [weak = weak_from_this(), ids](const Result<void>& result) {
+            const auto current = weak.lock();
+            if (!current || !current->owner_.identity().hasValue() || current->inputs_.closing()) return;
+            for (const auto& id : ids) current->installStateChanged(id);
+            const auto text = result.hasValue() ? plugin_runtime::workspaceText("extensions.extensionActionCompleted")
+                                                : plugin_runtime::workspaceText("extensions.extensionActionFailed");
+            current->writeLog(text.arg(ids.join(", ")).toStdString(),
+                              result.hasValue() ? ui::OutputLevel::Info : ui::OutputLevel::Error,
+                              {{}, result.hasValue() ? "EXTENSION_ACTION_COMPLETED" : "EXTENSION_ACTION_FAILED"});
+            current->notifyChanged();
+        });
+        return task;
+    } catch (const StartupError& error) {
+        writeLog(plugin_runtime::workspaceText("extensions.theExtensionActionDidNotComplete").toStdString(),
+                 ui::OutputLevel::Error, {{}, "EXTENSION_ACTION_FAILED"});
+        notifyChanged();
+        return failedTask(error.detail);
+    }
+}
+
+Result<SuiteReview> WorkspaceExtensions::reviewSuite(const SuiteRequest& request) const
+{
+    const auto access = workspace_.lock();
+    const auto* suites = dynamic_cast<const SuiteService*>(access.get());
+    if (!suites || !owner_.identity().hasValue() || inputs_.closing())
+        return Result<SuiteReview>::failure(unavailable(workspaceText("extensions.workspaceClosed")));
+    if (!canDetach())
+        return Result<SuiteReview>::failure(unavailable(workspaceText("extensions.workspaceChangesAreInProgressRetryWhen")));
+    return suites->reviewSuite(request);
+}
+
+Task<void> WorkspaceExtensions::applySuite(SuiteRequest request, QString fingerprint, std::shared_ptr<SuiteProgress> progress)
+{
+    const auto access = workspace_.lock();
+    auto* suites = dynamic_cast<SuiteService*>(access.get());
+    if (!suites || !owner_.identity().hasValue())
+        return failedTask(unavailable(workspaceText("extensions.workspaceClosed")));
+    const auto selected = request.selected;
+    return mutate(selected, [&] {
+        return suites->applySuite(std::move(request), std::move(fingerprint), std::move(progress));
+    });
 }
 
 void WorkspaceExtensions::bindWorkspace(std::weak_ptr<WorkspaceAccess> access)

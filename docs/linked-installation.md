@@ -34,3 +34,9 @@
 上述操作逐项经过管理器授权。单次预览中的 `reuse` 只证明当时可以复用。重挂后仍能复用不能证明套件拥有该成员，也不能用来授权组合卸载。
 
 [专项跟踪](https://github.com/03PIE-Eve/Loom/issues/146) · [修复前重现](https://github.com/03PIE-Eve/Loom-Workspace-Extensions/actions/runs/50601110020) · [修复后 Windows 8 项回归](https://github.com/03PIE-Eve/Loom-Workspace-Extensions/actions/runs/50601536086)
+
+## Suite review in Loom 2.2.7
+
+A new linked installation records its root and newly installed companions in the host catalog transaction. Reusing a package, adding it to a folder or restoring a retained reference grants no ownership. An explicit single-item enable takes that item out of suite management. Existing installations without a receipt remain individually manageable.
+
+The manager forwards checked members to the host and holds the same mutation barrier as individual changes. The host verifies service consumers, the current configuration and registered workspaces, and returns the effective action for each member. It enables providers first and disables consumers first. A shared installation may be disabled locally. Suite removal never calls plugin data deletion. When a step fails, the completed steps remain visible, and pending changes require review.

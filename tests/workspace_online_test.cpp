@@ -723,8 +723,35 @@ public:
     loader::QtConfigurationWriter writer;
 };
 
+/** @brief 经真实服务引用审阅和执行选择，事务完成前必须拒绝卸下管理器。 */
+void commitSuite(const ServiceRef<workbench::WorkspaceExtensionSession>& session, const workbench::SuiteRequest& request,
+                 const QStringList& independent)
+{
+    const auto progress = std::make_shared<workbench::SuiteProgress>();
+    const auto submitted = session.invoke([&](auto& manager) {
+        auto* provider = dynamic_cast<workbench::SuiteService*>(&manager);
+        expect(provider != nullptr, "manager must expose the private suite capability");
+        const auto plan = require(provider->reviewSuite(request));
+        expect(!plan.fingerprint.isEmpty() && plan.order.size() == request.selected.size(), "review exact suite scope");
+        for (const auto& member : plan.members)
+            if (independent.contains(member.moduleId))
+                expect(member.reason == workbench::SuiteReason::Independent && !member.selectable(), "retain independent installs");
+        auto task = provider->applySuite(request, plan.fingerprint, progress);
+        expect(!manager.canDetach() && !provider->reviewSuite(request).hasValue(), "one suite mutation at a time");
+        return task;
+    });
+    require(*wait(submitted));
+    auto actual = progress->completed;
+    auto expected = request.selected;
+    actual.sort();
+    expected.sort();
+    expect(std::equal(actual.cbegin(), actual.cend(), expected.cbegin(), expected.cend()) && progress->current.isEmpty(), "read back precisely the confirmed members");
+    require(session.withService([](auto& manager) { expect(manager.canDetach(), "release suite mutation barrier"); }));
+}
+
 /** @brief 联装入口不能替用户决定已有成员的启停和卸载。重绑后仍应按最新状态重新审阅。 */
-void verifyCompanionOwnership(const ui::ExtensionControls& controls, const QString& primary, const QString& requiredPath)
+void verifyCompanionOwnership(const ui::ExtensionControls& controls, const QString& primary, const QString& requiredPath,
+                              const ServiceRef<workbench::WorkspaceExtensionSession>& session)
 {
     using Action = ui::ExtensionAction;
     using State = ui::ExtensionEnablement;
@@ -745,6 +772,13 @@ void verifyCompanionOwnership(const ui::ExtensionControls& controls, const QStri
         expect(!current.missing && !current.pending && current.instances == 1 && current.enablement == state &&
                current.packageHash == original.sha256, "companion version, instance or enablement changed");
     };
+    const QStringList folder{rootId, requiredId, optionalId};
+    const QStringList original{rootId, requiredId};
+    commitSuite(session, {host::Action::Disable, folder, original}, {optionalId});
+    unchanged(all, State::Disabled);
+    unchanged(all.companions.front(), State::Disabled);
+    unchanged(all.companions.back(), State::Enabled);
+    commitSuite(session, {host::Action::Enable, folder, original}, {optionalId});
     act(rootId, Action::Disable);
     unchanged(all.companions.front(), State::Enabled);
     unchanged(all.companions.back(), State::Enabled);
@@ -765,7 +799,7 @@ void verifyCompanionOwnership(const ui::ExtensionControls& controls, const QStri
     unchanged(all, State::Enabled);
     unchanged(all.companions.front(), State::Disabled);
     unchanged(all.companions.back(), State::Enabled);
-    act(rootId, Action::UninstallAndRemoveWorkspaceConfig);
+    commitSuite(session, {host::Action::Uninstall, folder, {rootId}}, {requiredId, optionalId});
     const auto remaining = require(controls.list());
     expect(std::none_of(remaining.cbegin(), remaining.cend(), [&](const auto& row) { return row.id == rootId; }),
            "removing the root configuration must not leave a missing reference");
@@ -877,7 +911,13 @@ void verifyLinked(const QStringList& args, const QDir& directory)
     expect(!wait(controls->installReviewed(online))->hasValue() && writer->attempts == 1 &&
            require(catalog.installed()).isEmpty() && read(path) == empty && require(session->snapshot()).coordinator.running.empty(),
            "failed workspace save must restore running instances and leave catalog unpublished");
+    expect(require(catalog.origins()).records.isEmpty(), "no ownership on failed save");
     require(*wait(controls->installReviewed(online)));
+    const auto first = require(catalog.origins());
+    const auto batch = first.records.value(root.moduleId).batch;
+    expect(!batch.isEmpty() && first.records.size() == 2 &&
+           first.records.value(online.companions.front().item.id).batch == batch,
+           "commit ownership with the package selection");
     expect(require(catalog.installed()).size() == 2 && writer->attempts == 2 &&
            require(session->snapshot()).coordinator.running.size() == 2, "one commit installs both required packages");
     expect(!wait(controls->installReviewed(local))->hasValue(), "stale review cannot overwrite the new selection");
@@ -927,7 +967,12 @@ void verifyLinked(const QStringList& args, const QDir& directory)
     for (std::size_t i = 0; i < before.running.size(); ++i)
         expect(before.running[i].instance == after.running[i].instance && before.running[i].epoch == after.running[i].epoch,
                "manager restart must not rebuild a running business instance");
-    verifyCompanionOwnership(*controls, primary, requiredPath);
+    extensions::Catalog reopened;
+    require(reopened.recover(path));
+    const auto reopenedReceipts = require(reopened.origins());
+    expect(reopenedReceipts.records.value(root.moduleId).batch == batch && reopenedReceipts.workspace == first.workspace,
+           "reopen the original batch after rollback, optional additions and manager remount");
+    verifyCompanionOwnership(*controls, primary, requiredPath, restored);
     expect(require(catalog.installed()).size() == 2 && require(session->snapshot()).coordinator.running.empty(),
            "both independent packages must remain installed and stopped");
     require(*wait(session->close()));
