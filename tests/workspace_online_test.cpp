@@ -363,6 +363,21 @@ private:
     std::vector<std::pair<qint64, qint64>> samples_;
 };
 
+/** @brief 每次从当前管理器读取状态，不能沿用上一步的安装记录。 */
+ui::ExtensionItem listedItem(const ui::ExtensionControls& controls, const QString& id)
+{
+    const auto items = require(controls.list());
+    const auto item = std::find_if(items.cbegin(), items.cend(), [&](const auto& row) { return row.id == id; });
+    expect(item != items.cend(), "extension absent from inventory");
+    return *item;
+}
+
+/** @brief 只执行当前清单明确提供的动作。 */
+bool hasAction(const ui::ExtensionItem& item, ui::ExtensionAction action)
+{
+    return std::find(item.actions.cbegin(), item.actions.cend(), action) != item.actions.cend();
+}
+
 /** @brief 验证管理器的发行来源、更新确认和并发下载约束。 */
 void verify(const QByteArray& first, const QByteArray& next, const QByteArray& legacy,
             const BundleFixture& bundle, const BundleFixture& parallel, const BundleFixture& incomplete,
@@ -482,15 +497,7 @@ void verify(const QByteArray& first, const QByteArray& next, const QByteArray& l
     const auto& bundledId = bundle.current.moduleId;
     const auto candidate = controls->availableUpdate(bundledId);
     expect(candidate && candidate->version == bundle.nextVersion, "offer the compatible built-in Release");
-    const auto inventory = [&](const QString& id) {
-        const auto items = require(controls->list());
-        const auto item = std::find_if(items.cbegin(), items.cend(), [&](const auto& row) { return row.id == id; });
-        expect(item != items.cend(), "the built-in extension must remain in the inventory");
-        return *item;
-    };
-    const auto hasAction = [](const auto& item, ui::ExtensionAction action) {
-        return std::find(item.actions.cbegin(), item.actions.cend(), action) != item.actions.cend();
-    };
+    const auto inventory = [&](const QString& id) { return listedItem(*controls, id); };
     expect(hasAction(inventory(bundledId), ui::ExtensionAction::Update), "the built-in update must be selectable");
     const auto& parallelId = parallel.current.moduleId;
     const auto parallelCandidate = controls->availableUpdate(parallelId);
@@ -716,6 +723,59 @@ public:
     loader::QtConfigurationWriter writer;
 };
 
+/** @brief 联装入口不能替用户决定已有成员的启停和卸载。重绑后仍应按最新状态重新审阅。 */
+void verifyCompanionOwnership(const ui::ExtensionControls& controls, const QString& primary, const QString& requiredPath)
+{
+    using Action = ui::ExtensionAction;
+    using State = ui::ExtensionEnablement;
+    const auto preview = [&](const QString& path) { return require(*wait(controls.preview(path))); };
+    const auto act = [&](const QString& id, Action action) {
+        const auto current = listedItem(controls, id);
+        expect(hasAction(current, action), "individual member operation must be offered");
+        require(*wait(controls.apply(action, id, {}, current.packageHash)));
+    };
+    const auto all = preview(primary);
+    expect(all.companions.size() == 2 && all.companions.front().reuse && all.companions.back().reuse,
+           "a remounted manager must recognize both installed companions");
+    const auto& rootId = all.item.id;
+    const auto& requiredId = all.companions.front().item.id;
+    const auto& optionalId = all.companions.back().item.id;
+    const auto unchanged = [&](const ui::ExtensionPreview& original, State state) {
+        const auto current = listedItem(controls, original.item.id);
+        expect(!current.missing && !current.pending && current.instances == 1 && current.enablement == state &&
+               current.packageHash == original.sha256, "companion version, instance or enablement changed");
+    };
+    act(rootId, Action::Disable);
+    unchanged(all.companions.front(), State::Enabled);
+    unchanged(all.companions.back(), State::Enabled);
+    act(rootId, Action::Enable);
+    act(rootId, Action::UninstallAndRemoveWorkspaceConfig);
+    unchanged(all.companions.front(), State::Enabled);
+    unchanged(all.companions.back(), State::Enabled);
+
+    // 独立安装并停用必需项，再从主包安装。取消可选项不能触碰已装版本。
+    act(requiredId, Action::UninstallAndRemoveWorkspaceConfig);
+    require(*wait(controls.installReviewed(preview(requiredPath))));
+    act(requiredId, Action::Disable);
+    auto review = preview(primary);
+    expect(review.installedHash.isEmpty() && review.companions.size() == 2 &&
+           review.companions.front().reuse && review.companions.back().reuse, "reuse manual members before reinstall");
+    review.companions.back().selected = false;
+    require(*wait(controls.installReviewed(review)));
+    unchanged(all, State::Enabled);
+    unchanged(all.companions.front(), State::Disabled);
+    unchanged(all.companions.back(), State::Enabled);
+    act(rootId, Action::UninstallAndRemoveWorkspaceConfig);
+    const auto remaining = require(controls.list());
+    expect(std::none_of(remaining.cbegin(), remaining.cend(), [&](const auto& row) { return row.id == rootId; }),
+           "removing the root configuration must not leave a missing reference");
+    unchanged(all.companions.front(), State::Disabled);
+    unchanged(all.companions.back(), State::Enabled);
+    act(optionalId, Action::Disable);
+    unchanged(all.companions.front(), State::Disabled);
+    unchanged(all.companions.back(), State::Disabled);
+}
+
 /** @brief 验证联装回滚及恢复管理器后工作区实例与修订保持不变。 */
 void verifyLinked(const QStringList& args, const QDir& directory)
 {
@@ -867,6 +927,9 @@ void verifyLinked(const QStringList& args, const QDir& directory)
     for (std::size_t i = 0; i < before.running.size(); ++i)
         expect(before.running[i].instance == after.running[i].instance && before.running[i].epoch == after.running[i].epoch,
                "manager restart must not rebuild a running business instance");
+    verifyCompanionOwnership(*controls, primary, requiredPath);
+    expect(require(catalog.installed()).size() == 2 && require(session->snapshot()).coordinator.running.empty(),
+           "both independent packages must remain installed and stopped");
     require(*wait(session->close()));
     expect(require(*wait(kernel->close())).quiescent, "linked workspace closes");
     require(input.retire());
