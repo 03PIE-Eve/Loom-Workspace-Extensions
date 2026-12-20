@@ -425,6 +425,25 @@ void verifySingle(const QString& firstPath, const QString& nextPath, const QDir&
     apply(ExtensionAction::Uninstall, first.sha256);
     expect(card().missing && !card().pending && offersRemoval(card()) && require(catalog->installed()).isEmpty(),
            "uninstall keeping settings must allow reference removal without restarting");
+    const auto newer = review(nextPath);
+    expect(newer.installedHash.isEmpty() && newer.item.pending, "a new package must still account for the old resident");
+    commit(newer);
+    const auto pending = card();
+    expect(inspect().unavailable && !inspect().missingFile && pending.pending && !pending.missing &&
+           pending.packageHash == newer.sha256 && pending.instances == 1 &&
+           std::find(pending.actions.begin(), pending.actions.end(), ExtensionAction::Restart) != pending.actions.end(),
+           "an unavailable prior generation must not hide the installed restart target");
+    const auto manifest = require(catalog->installed()).first().manifestPath;
+    const auto backup = manifest + ".held";
+    expect(QFile::rename(manifest, backup), "cannot temporarily move the fixture manifest");
+    const auto broken = card();
+    expect(QFile::rename(backup, manifest), "cannot restore the fixture manifest");
+    expect(broken.missing && !broken.pending &&
+           std::find(broken.actions.begin(), broken.actions.end(), ExtensionAction::Restart) == broken.actions.end(),
+           "a missing target file requires repair even with an older image resident");
+    expect(!card().missing && card().pending, "restoring the file should reveal the existing restart plan");
+    apply(ExtensionAction::Uninstall, newer.sha256);
+    expect(card().missing && !card().pending && card().instances == 1, "removing the pending package must retain settings");
     apply(ExtensionAction::Uninstall, {});
     expect(require(controls->list()).empty() && require(loader::parseConfiguration(
         require(loader::readConfigurationFile(path)).text)).structure().entries().empty(),
