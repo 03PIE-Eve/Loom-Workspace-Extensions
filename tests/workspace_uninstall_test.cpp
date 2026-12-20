@@ -30,13 +30,14 @@ void write(const QString& path, const QByteArray& bytes)
 }
 
 /** @brief 由真实动态库打包声明支持空闲换代的候选。 */
-QString package(const QStringList& args, const QDir& directory, int library)
+QString package(const QStringList& args, const QDir& directory, int library, bool single)
 {
     const auto metadata = directory.filePath("fixture.json");
-    write(metadata, R"({"formatVersion":2,"kind":"business","name":"Uninstall fixture","publisher":"Test","lifecycle":"replaceWhenIdle","defaultConfig":{"generation":"fresh"}})");
+    write(metadata, single ? R"({"formatVersion":2,"kind":"business","name":"Single fixture","publisher":"Test","lifecycle":"restartOnly"})"
+                           : R"({"formatVersion":2,"kind":"business","name":"Uninstall fixture","publisher":"Test","lifecycle":"replaceWhenIdle","defaultConfig":{"generation":"fresh"}})");
     const auto output = directory.filePath(QStringLiteral("fixture-%1.pluginpkg").arg(library));
     QProcess cmake;
-    cmake.start(args[1], {"-DWORKBENCH_CONTRACT=1", "-DWORKBENCH_VERSION=0.3.1",
+    cmake.start(args[1], {single ? "-DWORKBENCH_CONTRACT=9" : "-DWORKBENCH_CONTRACT=1", "-DWORKBENCH_VERSION=2.2.0",
                          "-DLIBRARY=" + args[library], "-DPACKAGE_JSON=" + metadata, "-DOUTPUT=" + output, "-P", args[2]});
     expect(cmake.waitForFinished(30000), "fixture packaging timed out");
     if (cmake.exitStatus() != QProcess::NormalExit || cmake.exitCode() != 0)
@@ -335,6 +336,107 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
     require(provider.release());
     require(scheduler->close());
 }
+
+/** @brief 从空工作区走管理器的真实单包入口。业务工厂无外部服务，工作区、目录及宿主均为生产实现。 */
+void verifySingle(const QString& firstPath, const QString& nextPath, const QDir& directory)
+{
+    const auto scheduler = std::make_shared<qt::QtScheduler>();
+    const auto kernel = std::make_shared<Kernel>(scheduler);
+    const auto catalog = std::make_shared<extensions::Catalog>();
+    auto inputs = std::make_shared<workbench::WorkspaceInputs>();
+    inputs->workbenchContract = QStringLiteral("9");
+    inputs->scheduler = scheduler;
+    inputs->catalog = catalog;
+    inputs->closing = [] { return false; };
+    inputs->selected = [] { return QString{}; };
+    inputs->requested = [] { return Result<QString>::success({}); };
+    auto provider = require(kernel->services().stage({workbench::workspaceInputsKey}, inputs));
+    require(provider.publish());
+    const auto contract = workbench::workspaceExtensionsContract();
+    const auto runtime = require(kernel->registerPlugin(contract.id, [](Context context) {
+        return workbench::activateWorkspaceExtensions(std::move(context));
+    }, contract.dependencies, contract.outputs));
+    require(*wait(require(kernel->mount(runtime)).ready()));
+    const auto service = require(kernel->services().find<workbench::WorkspaceExtensionSession>({workbench::workspaceSessionKey}));
+    const auto path = directory.filePath("single.yaml");
+    const auto workspace = emptyWorkspace(kernel, catalog, *inputs, path);
+    std::shared_ptr<ui::ExtensionControls> controls;
+    require(service.withService([&](auto& manager) {
+        manager.bindWorkspace(workspace);
+        controls = manager.controls();
+    }));
+    const auto review = [&](const QString& file) { return require(*wait(controls->preview(file))); };
+    const auto first = review(firstPath);
+    const auto id = first.item.id;
+    const auto inspect = [&] {
+        const auto inventory = require(workspace->inventory());
+        return inventory.states.at(id);
+    };
+    const auto card = [&] {
+        const auto items = require(controls->list());
+        expect(items.size() == 1 && items.front().id == id, "inventory must show this module exactly once");
+        return items.front();
+    };
+    const auto commit = [&](const ui::ExtensionPreview& item) { require(*wait(controls->installReviewed(item))); };
+    const auto apply = [&](ExtensionAction action, const QString& digest) {
+        require(*wait(controls->apply(action, id, {}, digest)));
+    };
+    expect(!first.item.pending && first.installedHash.isEmpty() && require(catalog->installed()).isEmpty(),
+           "preview or cancellation may not change the catalog");
+    commit(first);
+    const auto current = inspect();
+    expect(!card().pending && current.configured == 1 && current.runningVersion == first.item.version.toStdString(),
+           "first activation of a restart-only package should run immediately");
+    expect(!wait(controls->installReviewed(first))->hasValue(), "a stale fresh-install confirmation was accepted");
+    apply(ExtensionAction::Disable, first.sha256);
+    commit(review(firstPath));
+    expect(!card().pending && inspect().enablement == host::Enablement::Disabled &&
+           inspect().configured == 1 && !inspect().runningVersion, "same-archive reinstall must keep disabled state");
+    apply(ExtensionAction::Enable, first.sha256);
+    expect(!card().pending && inspect().runningVersion == current.runningVersion, "re-enable should use resident code");
+
+    const auto damaged = directory.filePath("damaged.pluginpkg");
+    write(damaged, "invalid package");
+    expect(!wait(controls->preview(damaged))->hasValue() && inspect().installedHash == current.installedHash,
+           "damaged package changed the installed selection");
+    const auto update = review(nextPath);
+    expect(update.installedHash == first.sha256 && update.impactFingerprint.isEmpty(),
+           "restart-only update must bind the previous package without requesting live replacement");
+    auto altered = update;
+    altered.path = damaged;
+    expect(!wait(controls->installReviewed(altered))->hasValue() && inspect().runningVersion == current.runningVersion,
+           "changed archive replaced a running plugin");
+    commit(update);
+    const auto staged = inspect();
+    expect(card().pending && staged.update == host::UpdateState::RestartRequired &&
+           staged.installedVersion == update.item.version.toStdString() && staged.nextVersion == staged.installedVersion &&
+           staged.runningVersion == current.runningVersion && staged.configured == 1, "pending update lost the running version");
+    expect(!wait(controls->installReviewed(update))->hasValue(), "an outdated update confirmation was accepted");
+    const auto restore = review(firstPath);
+    commit(restore);
+    expect(!restore.item.pending && !card().pending && inspect().runningVersion == current.runningVersion &&
+           inspect().installedVersion == current.installedVersion && !inspect().nextVersion,
+           "reselecting the running package should cancel the need to restart");
+    apply(ExtensionAction::Uninstall, first.sha256);
+    expect(card().missing && !card().pending && offersRemoval(card()) && require(catalog->installed()).isEmpty(),
+           "uninstall keeping settings must allow reference removal without restarting");
+    apply(ExtensionAction::Uninstall, {});
+    expect(require(controls->list()).empty() && require(loader::parseConfiguration(
+        require(loader::readConfigurationFile(path)).text)).structure().entries().empty(),
+        "reference cleanup left a card or workspace configuration");
+    commit(review(firstPath));
+    expect(!card().pending && inspect().configured == 1 && inspect().runningVersion == current.runningVersion,
+           "reinstalling after cleanup must reuse the actual resident version");
+    apply(ExtensionAction::UninstallAndRemoveWorkspaceConfig, first.sha256);
+    expect(require(controls->list()).empty() && require(catalog->installed()).isEmpty(),
+           "clear-settings uninstall left visible inventory");
+    expect(update.item.pending, "the update preview did not disclose the required restart");
+    require(*wait(workspace->session()->close()));
+    expect(require(*wait(kernel->close())).quiescent, "single-package kernel must close cleanly");
+    require(provider.retire());
+    require(provider.release());
+    require(scheduler->close());
+}
 }
 
 /** @brief 在隔离用户目录中创建双版本包并执行回归测试。 */
@@ -343,12 +445,16 @@ int main(int argc, char** argv)
     const QCoreApplication app(argc, argv);
     try {
         const auto args = app.arguments();
-        expect(args.size() == 5, "missing native fixture libraries or package writer");
+        const bool single = args.size() == 6 && args.last() == "--single";
+        expect(single || args.size() == 5, "missing native fixture libraries or package writer");
         auto profile = isolatedProfile(QStringLiteral("LoomWorkspaceUninstall-"));
         QTemporaryDir stage;
         expect(stage.isValid(), "cannot create uninstall fixture directory");
         const QDir directory(stage.path());
-        verify(package(args, directory, 3), package(args, directory, 4), directory);
+        const auto first = package(args, directory, 3, single);
+        const auto next = package(args, directory, 4, single);
+        if (single) verifySingle(first, next, directory);
+        else verify(first, next, directory);
         removeProfile(profile);
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return EXIT_FAILURE; }
 }

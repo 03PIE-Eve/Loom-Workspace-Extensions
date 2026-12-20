@@ -82,10 +82,12 @@ if(BUILD_TESTING)
     target_link_libraries(plugin_runtime_workspace_uninstall_tests PRIVATE plugin_runtime_workspace_extension_runtime
         WorkbenchHost::HostCatalog WorkbenchHost::HostWorkspace WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
     add_dependencies(plugin_runtime_workspace_uninstall_tests plugin_runtime_catalog_fixture plugin_runtime_catalog_fixture_next)
-    add_test(NAME extensions.workspace_uninstall COMMAND plugin_runtime_workspace_uninstall_tests
+    set(uninstall_fixtures
         "${CMAKE_COMMAND}" "${WorkbenchHost_CMAKE_DIR}/WriteExtensionPackage.cmake"
         "$<TARGET_FILE:plugin_runtime_catalog_fixture>" "$<TARGET_FILE:plugin_runtime_catalog_fixture_next>")
-    set_tests_properties(extensions.workspace_uninstall PROPERTIES TIMEOUT 45)
+    add_test(NAME extensions.workspace_uninstall COMMAND plugin_runtime_workspace_uninstall_tests ${uninstall_fixtures})
+    add_test(NAME extensions.single_lifecycle COMMAND plugin_runtime_workspace_uninstall_tests ${uninstall_fixtures} --single)
+    set_tests_properties(extensions.workspace_uninstall extensions.single_lifecycle PROPERTIES TIMEOUT 45)
 
     add_executable(plugin_runtime_configured_desktop_tests tests/configured_desktop_test.cpp)
     plugin_runtime_target_defaults(plugin_runtime_configured_desktop_tests)
