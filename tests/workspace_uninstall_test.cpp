@@ -168,7 +168,7 @@ void verify(const QString& firstPath, const QString& nextPath, const QDir& direc
     expect(require(session->snapshot()).coordinator.running.size() == 1, "active fixture instance is missing");
 
     const auto stale = require(*wait(controls->preview(nextPath)));
-    expect(!stale.impactFingerprint.isEmpty() && stale.affectedInstances.size() == 1 &&
+    expect(!stale.item.pending && !stale.impactFingerprint.isEmpty() && stale.affectedInstances.size() == 1 &&
            !stale.waitingForIdle, "replacement preview did not include its impact and idle state");
     auto changed = stale;
     changed.affectedInstances.clear();
@@ -402,6 +402,11 @@ void verifySingle(const QString& firstPath, const QString& nextPath, const QDir&
     const auto update = review(nextPath);
     expect(update.installedHash == first.sha256 && update.impactFingerprint.isEmpty(),
            "restart-only update must bind the previous package without requesting live replacement");
+    expect(update.item.pending && !update.item.state.isEmpty(), "the update preview did not disclose the required restart");
+    auto outdated = update;
+    outdated.item.pending = false;
+    expect(!wait(controls->installReviewed(outdated))->hasValue() && inspect().installedHash == current.installedHash,
+           "changed application mode must be reviewed again");
     auto altered = update;
     altered.path = damaged;
     expect(!wait(controls->installReviewed(altered))->hasValue() && inspect().runningVersion == current.runningVersion,
@@ -430,7 +435,9 @@ void verifySingle(const QString& firstPath, const QString& nextPath, const QDir&
     apply(ExtensionAction::UninstallAndRemoveWorkspaceConfig, first.sha256);
     expect(require(controls->list()).empty() && require(catalog->installed()).isEmpty(),
            "clear-settings uninstall left visible inventory");
-    expect(update.item.pending, "the update preview did not disclose the required restart");
+    const auto reinstallDifferent = review(nextPath);
+    expect(reinstallDifferent.installedHash.isEmpty() && reinstallDifferent.item.pending,
+           "a different resident image still matters after uninstalling the package");
     require(*wait(workspace->session()->close()));
     expect(require(*wait(kernel->close())).quiescent, "single-package kernel must close cleanly");
     require(provider.retire());
