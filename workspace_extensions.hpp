@@ -5,6 +5,7 @@
 #include "extension_repository.hpp"
 #include "github_account_service.hpp"
 #include "platform_update_service.hpp"
+#include "suite_service.hpp"
 #include "workspace_extension_contract.hpp"
 #include <QTemporaryDir>
 #include <QThreadPool>
@@ -27,7 +28,7 @@ Task<void> activateWorkspaceExtensions(Context context, std::shared_ptr<github::
 /** @brief 管理器仅拥有界面控制、更新策略和网络工作，运行状态保存在宿主。 */
 class WorkspaceExtensions final : public WorkspaceExtensionSession,
                                   public ExtensionRepositoryService, public PlatformUpdateService,
-                                  public GitHubAccountServiceV2,
+                                  public GitHubAccountServiceV2, public SuiteService,
                                   public std::enable_shared_from_this<WorkspaceExtensions> {
 public:
     /** @brief 拷贝由宿主提供的能力，保留当前激活代的上下文用于鉴权。 */
@@ -41,6 +42,10 @@ public:
     void bindWorkspace(std::weak_ptr<WorkspaceAccess> workspace) override;
     /** @brief 已受理的配置和安装请求完成后才允许停用管理器。 */
     bool canDetach() const override;
+    /** @brief 只读转交主机核验，管理器不从界面排列推断安装权。 */
+    Result<SuiteReview> reviewSuite(const SuiteRequest& request) const override;
+    /** @brief 组合和单项共享同一写入与退役屏障。 */
+    Task<void> applySuite(SuiteRequest request, QString fingerprint, std::shared_ptr<SuiteProgress> progress) override;
     /** @brief 按宿主已确认的桌面更新选择状态。 */
     void setActiveDesktop(const extensions::Package& package) override;
     /** @brief 缓存当前进程显示语言，目录中的选择在下次启动生效。 */
@@ -68,6 +73,8 @@ public:
     /** @brief 订阅账户变更，令牌释放时取消订阅。 */
     std::shared_ptr<void> observeGitHubAccount(std::function<void()> changed) override;
 private:
+    /** @brief 对已确认的单项或组合写入保持同一操作屏障，完成后重新读取所有受影响项。 */
+    Task<void> mutate(const QStringList& ids, const std::function<Task<void>()>& start);
     /** @brief 合并包元数据和当前语言资源。 */
     ui::ExtensionItem describe(const extensions::Package& package) const;
     /** @brief 以已安装版本、工作区意图与宿主驻留记录生成管理视图。 */

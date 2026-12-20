@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(PluginRuntimeWorkspaceExtensions VERSION 2.2.1 LANGUAGES CXX)
+project(PluginRuntimeWorkspaceExtensions VERSION 2.2.2 LANGUAGES CXX)
 
 if(NOT PROJECT_IS_TOP_LEVEL)
     message(FATAL_ERROR "Build Workspace Extensions independently with the installed PluginRuntime Workbench SDK.")
@@ -13,7 +13,7 @@ if(MSVC AND PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX)
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "${PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX}")
 endif()
 
-find_package(WorkbenchHost 2.2.0 EXACT CONFIG REQUIRED)
+find_package(WorkbenchHost 2.2.7 EXACT CONFIG REQUIRED)
 if(NOT WorkbenchHost_BUNDLE_CONTRACT STREQUAL "9" OR NOT PluginRuntime_VERSION STREQUAL "1.0.0")
     message(FATAL_ERROR "This plugin requires Workbench contract 9 and PluginRuntime SDK 1.0.0")
 endif()
@@ -82,10 +82,12 @@ if(BUILD_TESTING)
     target_link_libraries(plugin_runtime_workspace_uninstall_tests PRIVATE plugin_runtime_workspace_extension_runtime
         WorkbenchHost::HostCatalog WorkbenchHost::HostWorkspace WorkbenchHost::ConfigStoreQt PluginRuntime::Qt)
     add_dependencies(plugin_runtime_workspace_uninstall_tests plugin_runtime_catalog_fixture plugin_runtime_catalog_fixture_next)
-    add_test(NAME extensions.workspace_uninstall COMMAND plugin_runtime_workspace_uninstall_tests
+    set(uninstall_fixtures
         "${CMAKE_COMMAND}" "${WorkbenchHost_CMAKE_DIR}/WriteExtensionPackage.cmake"
         "$<TARGET_FILE:plugin_runtime_catalog_fixture>" "$<TARGET_FILE:plugin_runtime_catalog_fixture_next>")
-    set_tests_properties(extensions.workspace_uninstall PROPERTIES TIMEOUT 45)
+    add_test(NAME extensions.workspace_uninstall COMMAND plugin_runtime_workspace_uninstall_tests ${uninstall_fixtures})
+    add_test(NAME extensions.single_lifecycle COMMAND plugin_runtime_workspace_uninstall_tests ${uninstall_fixtures} --single)
+    set_tests_properties(extensions.workspace_uninstall extensions.single_lifecycle PROPERTIES TIMEOUT 45)
 
     add_executable(plugin_runtime_configured_desktop_tests tests/configured_desktop_test.cpp)
     plugin_runtime_target_defaults(plugin_runtime_configured_desktop_tests)

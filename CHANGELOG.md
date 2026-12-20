@@ -1,5 +1,11 @@
 # Workspace Extensions
 
+## 2.2.2
+
+- Review the effect of each update, including loaded versions that will change only after restart. Fix a misleading missing-package warning after reinstalling a different version with settings retained.
+- Relay suite previews and confirmed operations through the host's ownership checks. Block reentrant writes and manager retirement until the last operation settles.
+- Retain the 2.2.1 download timeout fixes. Build against Workbench SDK 2.2.7 with contract 9 and PluginRuntime SDK 1.0.0.
+
 ## 2.2.1
 
 - Read only the remaining release bytes at the end of a download. A complete file can be verified even if the server leaves the connection open without a Content-Length header.

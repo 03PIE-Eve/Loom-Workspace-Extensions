@@ -21,6 +21,16 @@ namespace plugin_runtime::workbench {
 using extensions::Package;
 using ui::ExtensionAction;
 using ui::ExtensionItem;
+namespace {
+/** @brief 只有当前显示选择、下次选择或活动资源发生变化，语言才需要重启。 */
+bool languageSwitchPending(const Package& package, const extensions::Language& active,
+                           const extensions::LanguageSelection& requested)
+{
+    const bool current = active.moduleId == package.moduleId;
+    return current != (requested.moduleId == package.moduleId) || (current && package.sha256 != active.sha256);
+}
+} // namespace
+
 ExtensionItem WorkspaceExtensions::describe(const Package& package) const
 {
     ExtensionItem item;
@@ -175,31 +185,7 @@ WorkspaceExtensions::WorkspaceExtensions(Context owner, WorkspaceInputs inputs,
                                         const ui::ExtensionPreview* selection = nullptr) {
         auto active = owner.identity();
         if (!active.hasValue()) return failedTask(active.error());
-        const auto instance = shared_from_this();
-        if (applying_ || (workspaceMutation_ && !workspaceMutation_->isReady()))
-            return failedTask(unavailable(workspaceText("extensions.workspaceChangesAreInProgressRetryWhen")));
-        // 在激活前向来源订阅者展示草稿，外层变更完成前拒绝嵌套写入。
-        QScopedValueRollback<bool> mutation(applying_, true);
-        try {
-            auto task = instance->apply(action, id, path, digest, std::move(verifiedLegacyHash), selection);
-            workspaceMutation_ = task;
-            task.thenOn(inputs_.scheduler, [weak = weak_from_this(), id, owner](const Result<void>& result) {
-                const auto current = weak.lock();
-                if (!current || !owner.identity().hasValue() || current->inputs_.closing()) return;
-                current->installStateChanged(id);
-                const auto text = result.hasValue() ? plugin_runtime::workspaceText("extensions.extensionActionCompleted")
-                                                    : plugin_runtime::workspaceText("extensions.extensionActionFailed");
-                current->writeLog(text.arg(id).toStdString(), result.hasValue() ? ui::OutputLevel::Info : ui::OutputLevel::Error,
-                                  {{}, result.hasValue() ? "EXTENSION_ACTION_COMPLETED" : "EXTENSION_ACTION_FAILED"});
-                current->notifyChanged();
-            });
-            return task;
-        } catch (const StartupError& error) {
-            instance->writeLog(plugin_runtime::workspaceText("extensions.theExtensionActionDidNotComplete").toStdString(),
-                               ui::OutputLevel::Error, {{}, "EXTENSION_ACTION_FAILED"});
-            instance->notifyChanged();
-            return failedTask(error.detail);
-        }
+        return shared_from_this()->mutate({id}, [&] { return apply(action, id, path, digest, std::move(verifiedLegacyHash), selection); });
     };
     controls_->apply = [submit](auto action, const QString& id, const QString& path, const QString& digest) {
         return submit(action, id, path, digest);
@@ -807,7 +793,9 @@ Result<ui::ExtensionPreview> WorkspaceExtensions::reviewPackage(const QString& p
         return Output::failure(unavailable(workspaceText("extensions.protectedOrMissingExtensionIdentity")));
     if (!supportsWorkbenchContract(package, inputs_.workbenchContract))
         return Output::failure(unavailable(workspaceText("github.invalidWorkbenchCompatibility")));
-    const auto installed = official ? Result<QVector<Package>>::success({*bundled}) : catalog_->installed();
+    extensions::LanguageSelection requestedLanguage;
+    const auto installed = official ? Result<QVector<Package>>::success({*bundled}) :
+        catalog_->installed(package.kind == "language" ? &requestedLanguage : nullptr);
     if (!installed.hasValue()) return Output::failure(installed.error());
     ui::ExtensionPreview review;
     review.item = describe(package);
@@ -855,21 +843,31 @@ Result<ui::ExtensionPreview> WorkspaceExtensions::reviewPackage(const QString& p
     }
     if (!package.companions.empty() && (official || !workspacePackage(package)))
         return Output::failure(unavailable(workspaceText("extensions.protectedOrMissingExtensionIdentity")));
-    if (!official && !companion && !review.installedHash.isEmpty() && workspacePackage(package)) {
+    // 预览复用宿主规划。卸载后可能仍有驻留代，首装路径也应核对当前实际镜像。
+    if (official) review.item.pending = true;
+    else if (package.kind == "language")
+        review.item.pending = languageSwitchPending(package, activeLanguage_, requestedLanguage);
+    else if (package.kind == "desktop")
+        review.item.pending = inputs_.selected() == package.moduleId && activeDesktop_ &&
+            (activeDesktop_->hash != package.sha256 || activeDesktop_->localizationHash != package.localizationHash);
+    else if (!companion && workspacePackage(package)) {
         const auto access = workspace_.lock();
         if (!access) return Output::failure(unavailable(workspaceText("extensions.workspaceClosed")));
-        WorkspaceChange change{host::Action::Update, package.moduleId, review.installedHash};
+        const auto action = review.installedHash.isEmpty() ? host::Action::Install : host::Action::Update;
+        WorkspaceChange change{action, package.moduleId, review.installedHash};
         change.candidate = package;
         change.packages.push_back({path, review.sha256, package.moduleId, review.installedHash, {}, {}, false});
         auto planned = access->preview(change);
         if (!planned.hasValue()) return Output::failure(planned.error());
         auto& impact = planned.value();
+        review.item.pending = impact.mode == host::ApplyMode::OnRestart;
         if (impact.mode == host::ApplyMode::WhenIdle) {
             review.impactFingerprint = std::move(impact.fingerprint);
             review.affectedInstances = std::move(impact.instances);
             review.waitingForIdle = impact.waitingForIdle;
         }
     }
+    if (review.item.pending) review.item.state = workspaceText("extensions.takesEffectAfterRestart");
     if (inspected) *inspected = package;
     return Output::success(std::move(review));
 }
@@ -1040,6 +1038,58 @@ void WorkspaceExtensions::describeUpdate(ExtensionItem& item) const
     if (item.update) item.actions.push_back(ExtensionAction::Update);
 }
 
+Task<void> WorkspaceExtensions::mutate(const QStringList& ids, const std::function<Task<void>()>& start)
+{
+    if (inputs_.closing()) return failedTask(unavailable(workspaceText("extensions.workspaceClosed")));
+    if (!canDetach()) return failedTask(unavailable(workspaceText("extensions.workspaceChangesAreInProgressRetryWhen")));
+    // 在激活前向来源订阅者展示草稿，外层变更完成前拒绝嵌套写入。
+    QScopedValueRollback<bool> mutation(applying_, true);
+    try {
+        auto task = start();
+        workspaceMutation_ = task;
+        task.thenOn(inputs_.scheduler, [weak = weak_from_this(), ids](const Result<void>& result) {
+            const auto current = weak.lock();
+            if (!current || !current->owner_.identity().hasValue() || current->inputs_.closing()) return;
+            for (const auto& id : ids) current->installStateChanged(id);
+            const auto text = result.hasValue() ? plugin_runtime::workspaceText("extensions.extensionActionCompleted")
+                                                : plugin_runtime::workspaceText("extensions.extensionActionFailed");
+            current->writeLog(text.arg(ids.join(", ")).toStdString(),
+                              result.hasValue() ? ui::OutputLevel::Info : ui::OutputLevel::Error,
+                              {{}, result.hasValue() ? "EXTENSION_ACTION_COMPLETED" : "EXTENSION_ACTION_FAILED"});
+            current->notifyChanged();
+        });
+        return task;
+    } catch (const StartupError& error) {
+        writeLog(plugin_runtime::workspaceText("extensions.theExtensionActionDidNotComplete").toStdString(),
+                 ui::OutputLevel::Error, {{}, "EXTENSION_ACTION_FAILED"});
+        notifyChanged();
+        return failedTask(error.detail);
+    }
+}
+
+Result<SuiteReview> WorkspaceExtensions::reviewSuite(const SuiteRequest& request) const
+{
+    const auto access = workspace_.lock();
+    const auto* suites = dynamic_cast<const SuiteService*>(access.get());
+    if (!suites || !owner_.identity().hasValue() || inputs_.closing())
+        return Result<SuiteReview>::failure(unavailable(workspaceText("extensions.workspaceClosed")));
+    if (!canDetach())
+        return Result<SuiteReview>::failure(unavailable(workspaceText("extensions.workspaceChangesAreInProgressRetryWhen")));
+    return suites->reviewSuite(request);
+}
+
+Task<void> WorkspaceExtensions::applySuite(SuiteRequest request, QString fingerprint, std::shared_ptr<SuiteProgress> progress)
+{
+    const auto access = workspace_.lock();
+    auto* suites = dynamic_cast<SuiteService*>(access.get());
+    if (!suites || !owner_.identity().hasValue())
+        return failedTask(unavailable(workspaceText("extensions.workspaceClosed")));
+    const auto selected = request.selected;
+    return mutate(selected, [&] {
+        return suites->applySuite(std::move(request), std::move(fingerprint), std::move(progress));
+    });
+}
+
 void WorkspaceExtensions::bindWorkspace(std::weak_ptr<WorkspaceAccess> access)
 {
     workspace_ = std::move(access);
@@ -1157,8 +1207,7 @@ std::vector<ExtensionItem> WorkspaceExtensions::inventory() const
             item.current = package.moduleId == activeLanguage_.moduleId;
             item.defaultOnNextLaunch = package.moduleId == requestedLanguage.moduleId;
             item.enablement = item.defaultOnNextLaunch ? ui::ExtensionEnablement::Enabled : ui::ExtensionEnablement::Disabled;
-            item.pending = item.current != item.defaultOnNextLaunch ||
-                           (item.current && package.sha256 != activeLanguage_.sha256);
+            item.pending = languageSwitchPending(package, activeLanguage_, requestedLanguage);
             item.missing = item.defaultOnNextLaunch ? !requestedLanguage.resourceValid : !QFileInfo::exists(package.resourcePath);
             item.state = item.missing ? plugin_runtime::workspaceText("extensions.repairRequired")
                        : item.pending ? plugin_runtime::workspaceText("extensions.takesEffectAfterRestart")
@@ -1175,8 +1224,9 @@ std::vector<ExtensionItem> WorkspaceExtensions::inventory() const
             const bool disabled = state.enablement == host::Enablement::Disabled || state.enablement == host::Enablement::Mixed;
             item.enablement = enabled ? (disabled ? ui::ExtensionEnablement::Mixed : ui::ExtensionEnablement::Enabled)
                                       : ui::ExtensionEnablement::Disabled;
-            item.missing = state.missingFile || state.unavailable;
-            item.pending = state.update == host::UpdateState::RestartRequired;
+            // 保留引用卸载后，旧工厂仍不可用。新包文件齐全且等待换代时不应再次提示安装。
+            item.pending = !state.missingFile && state.update == host::UpdateState::RestartRequired;
+            item.missing = state.missingFile || (state.unavailable && !item.pending);
             if (item.pending) {
                 item.state = state.runningVersion
                     ? workspaceText("extensions.installedRestartToReplace").arg(package.version, QString::fromStdString(*state.runningVersion))
@@ -1317,7 +1367,7 @@ Task<void> WorkspaceExtensions::apply(ExtensionAction action, const QString& id,
             fresh.impactFingerprint != (selection ? selection->impactFingerprint : QString{}) ||
             fresh.affectedInstances != (selection ? selection->affectedInstances : QStringList{}))
             return failedTask(unavailable(workspaceText("extensions.packageChangedSincePreview")));
-        if (selection && selection->installedHash != fresh.installedHash)
+        if (selection && (selection->installedHash != fresh.installedHash || selection->item.pending != fresh.item.pending))
             return failedTask(unavailable(workspaceText("extensions.theInstalledVersionChangedAfterPreviewReview")));
         change.installedHash = fresh.installedHash;
         if (!change.installedHash.isEmpty()) change.action = host::Action::Update;
