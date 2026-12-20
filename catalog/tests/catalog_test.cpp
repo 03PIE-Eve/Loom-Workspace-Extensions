@@ -207,7 +207,8 @@ void languagePackages(const QStringList& args, const QDir& dir)
     auto record = index.value("extensions").toArray().first().toObject();
     record.insert("sha256", incompatibleHash);
     index.insert("extensions", QJsonArray{record});
-    for (const auto* field : {"packageHash", "packageBytes", "installedAt"}) record.remove(field);
+    // 构造内容摘要匹配、翻译值无效的归档。安装归属同时间和字节数一样只属于本机。
+    for (const auto* field : {"packageHash", "packageBytes", "installedAt", "installation"}) record.remove(field);
     auto releases = index.value("releases").toObject();
     const auto releaseHash = QCryptographicHash::hash(QJsonDocument(record).toJson(QJsonDocument::Compact),
                                                       QCryptographicHash::Sha256).toHex();
@@ -435,13 +436,22 @@ void test(const QStringList& args)
     expect(repeated.installedAt == knownTime && require(Catalog(root).installed()).size() == 1,
            "exact same archive preserves its known time");
 
-    // Older catalog entries have the same release identity with neither local installation field.
+    // 缺少或损坏本地回执不会改变发行身份，也不能授权组合操作。
+    const auto manual = require(catalog.origins()).records.value(preview.moduleId);
+    expect(manual.packageHash == preview.packageHash && manual.batch.isEmpty(), "individual install stays independent");
+    record.insert("installation", QJsonObject{{"hash", "stale"}, {"manual", true}});
+    index.insert("extensions", QJsonArray{record});
+    write(indexPath, QJsonDocument(index).toJson());
+    expect(require(catalog.origins()).records.isEmpty() && require(catalog.installed()).size() == 1,
+           "unverified origin cannot authorize changes or hide a valid release");
+    record.remove("installation");
     record.remove("installedAt");
     record.remove("packageBytes");
     index.insert("extensions", QJsonArray{record});
     write(indexPath, QJsonDocument(index).toJson());
     const auto legacy = require(Catalog(root).installed()).first();
-    expect(legacy.packageBytes == -1 && !legacy.installedAt.isValid(), "legacy local installation facts stay unknown");
+    expect(legacy.packageBytes == -1 && !legacy.installedAt.isValid() && require(catalog.origins()).records.isEmpty(),
+           "legacy local installation facts stay unknown");
     const auto conflict = require(Catalog::preview(conflicting));
     expect(!catalog.install(conflicting, conflict.packageHash).hasValue(), "immutable release content");
     const auto addedReadme = require(Catalog::preview(documentedFirst));
