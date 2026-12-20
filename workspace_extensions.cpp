@@ -1196,8 +1196,9 @@ std::vector<ExtensionItem> WorkspaceExtensions::inventory() const
             const bool disabled = state.enablement == host::Enablement::Disabled || state.enablement == host::Enablement::Mixed;
             item.enablement = enabled ? (disabled ? ui::ExtensionEnablement::Mixed : ui::ExtensionEnablement::Enabled)
                                       : ui::ExtensionEnablement::Disabled;
-            item.missing = state.missingFile || state.unavailable;
-            item.pending = state.update == host::UpdateState::RestartRequired;
+            // 保留引用卸载后，旧工厂仍不可用。新包文件齐全且等待换代时不应再次提示安装。
+            item.pending = !state.missingFile && state.update == host::UpdateState::RestartRequired;
+            item.missing = state.missingFile || (state.unavailable && !item.pending);
             if (item.pending) {
                 item.state = state.runningVersion
                     ? workspaceText("extensions.installedRestartToReplace").arg(package.version, QString::fromStdString(*state.runningVersion))
