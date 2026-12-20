@@ -25,7 +25,7 @@ public:
     };
     DWORD open(const QUrl& url, const wchar_t* agent, const wchar_t* method, Timeouts timeouts);
     DWORD send(const std::wstring& headers, const QByteArray& body);
-    DWORD read(DWORD& bytes);
+    DWORD read(DWORD& bytes, qint64 maximum);
     const char* data() const { return buffer_.constData(); }
     HINTERNET handle() const { return request_.get(); }
 

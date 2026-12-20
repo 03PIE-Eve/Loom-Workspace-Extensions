@@ -258,7 +258,9 @@ HttpResult getReleaseResponse(const QUrl& url, const QByteArray& accept, qint64 
     for (;;) {
         if (deadline.hasExpired()) return HttpResult::failure(failure("github.connectionFailed", ErrorCode::ConfigIo));
         DWORD bytes = 0;
-        if (const auto error = exchange.read(bytes)) return winError(error);
+        // 发行资产的长度已确定，尾块只读剩余字节，避免等连接关闭。元数据多读一字节判断越界。
+        const auto maximum = limit - received + (accept == binaryMedia ? 0 : 1);
+        if (const auto error = exchange.read(bytes, maximum)) return winError(error);
         if (bytes == 0) break;
         received += bytes;
         if (received > limit) return HttpResult::failure(failure("github.responseTooLarge"));

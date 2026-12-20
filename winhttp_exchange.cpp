@@ -82,9 +82,11 @@ DWORD WinHttpExchange::send(const std::wstring& headers, const QByteArray& body)
     return await(WinHttpReceiveResponse(handle(), nullptr));
 }
 
-DWORD WinHttpExchange::read(DWORD& bytes)
+DWORD WinHttpExchange::read(DWORD& bytes, qint64 maximum)
 {
-    const auto error = await(WinHttpReadData(handle(), buffer_.data(), static_cast<DWORD>(buffer_.size()), nullptr));
+    if (maximum <= 0) return ERROR_INVALID_PARAMETER;
+    const auto count = static_cast<DWORD>(qMin<qint64>(maximum, buffer_.size()));
+    const auto error = await(WinHttpReadData(handle(), buffer_.data(), count, nullptr));
     if (error == ERROR_SUCCESS) bytes = bytes_;
     return error;
 }
