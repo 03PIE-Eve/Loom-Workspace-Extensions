@@ -14,7 +14,7 @@ WinHttpExchange::~WinHttpExchange()
     if (drained_) WaitForSingleObject(drained_.get(), INFINITE);
 }
 
-DWORD WinHttpExchange::open(const QUrl& url, const wchar_t* agent, const wchar_t* method, int receiveTimeoutMs)
+DWORD WinHttpExchange::open(const QUrl& url, const wchar_t* agent, const wchar_t* method, Timeouts timeouts)
 {
     if (stop_ && stop_()) return ERROR_CANCELLED;
     ready_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -28,7 +28,8 @@ DWORD WinHttpExchange::open(const QUrl& url, const wchar_t* agent, const wchar_t
     if (!WinHttpSetOption(session_.get(), WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT, &drained, sizeof(drained)))
         return GetLastError();
     drained_ = std::move(notification);
-    if (!WinHttpSetTimeouts(session_.get(), 5000, 5000, 5000, receiveTimeoutMs)) return GetLastError();
+    const int setup = timeouts.setupMs;
+    if (!WinHttpSetTimeouts(session_.get(), setup, setup, setup, timeouts.receiveMs)) return GetLastError();
 
     const bool secure = url.scheme() == QLatin1String("https");
     const auto host = url.host().toStdWString();
@@ -81,9 +82,11 @@ DWORD WinHttpExchange::send(const std::wstring& headers, const QByteArray& body)
     return await(WinHttpReceiveResponse(handle(), nullptr));
 }
 
-DWORD WinHttpExchange::read(DWORD& bytes)
+DWORD WinHttpExchange::read(DWORD& bytes, qint64 maximum)
 {
-    const auto error = await(WinHttpReadData(handle(), buffer_.data(), static_cast<DWORD>(buffer_.size()), nullptr));
+    if (maximum <= 0) return ERROR_INVALID_PARAMETER;
+    const auto count = static_cast<DWORD>(qMin<qint64>(maximum, buffer_.size()));
+    const auto error = await(WinHttpReadData(handle(), buffer_.data(), count, nullptr));
     if (error == ERROR_SUCCESS) bytes = bytes_;
     return error;
 }

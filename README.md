@@ -38,13 +38,19 @@ Workbench contract 9 supplies the repository ID and stable distribution ID. The 
 
 Release discovery uses one metadata worker and shares GitHub caching and rate limits with the transfer workers. Up to three downloads can run concurrently, each in its own staging directory. Package review and installation return to the workbench owner thread. The launcher persists each reviewed bundled update and applies the staged set when the workbench restarts.
 
+### Windows download timeouts
+
+Binary requests allow 15 seconds each for name resolution, connection and sending, and 30 seconds per receive. When WinHTTP reports timeout 12002 while downloading an installer or plugin package, the worker makes up to two more attempts within the original ten-minute budget. Each attempt starts at the verified release URL, follows only approved redirects and resets byte progress. The worker discards partial data and verifies the declared size and SHA-256 before publishing a file. Cancellation, HTTP failures, invalid redirects and verification errors stop the transfer immediately. API queries and sign-in keep their existing timeouts.
+
+If an older updater repeatedly times out, quit Loom, download the Windows installer and its checksum from the [official release](https://github.com/03PIE-Eve/Loom/releases/latest), verify the SHA-256 and run the installer in the existing installation directory. Check the installed version under **Help → About Loom**.
+
 ### Cancellation and shutdown
 
 GitHub release and avatar workers use asynchronous WinHTTP requests. On cancellation the worker closes the request and waits for outstanding callbacks before releasing buffers. Both clients keep their own response policies.
 
 ## GitHub Release
 
-Use a tag matching the plugin version in `CMakeLists.txt`, such as `v2.2.0`. Attach `plugin_runtime_workspace_extensions.pluginpkg` and `plugin-release.json` from `build/msvc-release/bin/system/packages/` before publishing an immutable Release. The generated manifest records the exact archive digest and the installed Workbench SDK version and bundle contract. Keep both filenames as generated.
+Use a tag matching the plugin version in `CMakeLists.txt`, such as `v2.2.1`. Attach `plugin_runtime_workspace_extensions.pluginpkg` and `plugin-release.json` from `build/msvc-release/bin/system/packages/` before publishing an immutable Release. The generated manifest records the exact archive digest and the installed Workbench SDK version and bundle contract. Keep both filenames as generated.
 
 If you cannot upload from the build machine, run **Stage release assets** on `main` with the `plugin-release-assets` artifact ID and the ID of a draft targeting the same commit. The shared [Loom upload workflow](https://github.com/03PIE-Eve/Loom/blob/sdk-v2.0.0/.github/workflows/stage-release.yml) checks both attachments without granting write access to package builds. It leaves publication to the release owner.
 
