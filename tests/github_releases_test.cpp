@@ -630,17 +630,29 @@ void recoverStalledDownload(ReleaseAsset asset)
     QTemporaryDir stage;
     check(stage.isValid(), "create timeout test directory");
     const auto path = stage.filePath(asset.name);
-    auto download = std::async(std::launch::async, [&] { return releases.download(asset, path, asset.size); });
+    const QByteArray prefix(64 * 1024, 'a');
+    const auto payload = prefix + 'b';
+    asset.size = payload.size();
+    asset.sha256 = QString::fromLatin1(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex());
+    std::promise<void> nearComplete;
+    auto download = std::async(std::launch::async, [&] {
+        return releases.download(asset, path, asset.size, {}, [&](qint64 bytes, qint64 total) {
+            if (attempts == 1 && bytes == total - 1) nearComplete.set_value();
+        });
+    });
     check(stalled.receiveRequest().startsWith("GET "), "receive the first asset request");
     const auto headers = "HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(asset.size) + "\r\n\r\n";
-    stalled.send(headers + "bad");
+    stalled.send(headers + prefix);
+    check(nearComplete.get_future().wait_for(5s) == std::future_status::ready, "stage all but the last byte");
     auto retry = retried.get_future();
     check(retry.wait_for(11s) == std::future_status::timeout, "allow a stall beyond the previous ten-second limit");
     check(retry.wait_for(45s) == std::future_status::ready, "retry a timed-out WinHTTP read");
     check(!QFile::exists(path) && healthy.receiveRequest().startsWith("GET "), "keep partial download private");
-    healthy.send(headers + contents);
+    // 第二次传完声明的字节后保持连接，验证无需额外等待 EOF。
+    healthy.send("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + payload);
+    check(download.wait_for(5s) == std::future_status::ready, "stop reading at the verified release size");
     QFile saved(path);
-    check(download.get().hasValue() && attempts == 2 && saved.open(QIODevice::ReadOnly) && saved.readAll() == contents,
+    check(download.get().hasValue() && attempts == 2 && saved.open(QIODevice::ReadOnly) && saved.readAll() == payload,
           "verify and commit the replacement bytes after a real WinHTTP timeout");
 }
 
