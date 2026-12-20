@@ -138,7 +138,7 @@ BytesResult sendAccountHttp(AccountRequest kind, const QUrl& url, const QByteArr
     const bool isAvatar = kind == AccountRequest::Avatar;
     const bool isForm = !isUser && !isAvatar;
     WinHttpExchange exchange(stop);
-    auto error = exchange.open(url, L"WorkspaceExtensions GitHub Account/1", isForm ? L"POST" : L"GET", 5000);
+    auto error = exchange.open(url, L"WorkspaceExtensions GitHub Account/1", isForm ? L"POST" : L"GET", {5000, 5000});
     if (error != ERROR_SUCCESS) return transportError(error);
 
     const auto headers = isUser

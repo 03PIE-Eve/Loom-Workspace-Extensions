@@ -77,6 +77,7 @@
   "github.cancelled": "GitHub request cancelled.",
   "github.cannotStageDownload": "Could not save the downloaded release asset.",
   "github.connectionFailed": "Could not connect to GitHub.",
+  "github.requestTimedOut": "The GitHub request timed out. Check your network or proxy and retry, or download the file manually from GitHub Releases.",
   "github.invalidLink": "Enter a GitHub repository, release, or release asset URL.",
   "github.invalidMetadata": "GitHub returned invalid release metadata.",
   "github.invalidRedirect": "GitHub returned an unsupported download redirect.",
