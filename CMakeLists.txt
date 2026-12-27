@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(PluginRuntimeWorkspaceExtensions VERSION 2.2.2 LANGUAGES CXX)
+project(PluginRuntimeWorkspaceExtensions VERSION 2.2.3 LANGUAGES CXX)
 
 if(NOT PROJECT_IS_TOP_LEVEL)
     message(FATAL_ERROR "Build Workspace Extensions independently with the installed PluginRuntime Workbench SDK.")

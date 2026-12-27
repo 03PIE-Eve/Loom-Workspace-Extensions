@@ -295,7 +295,7 @@ void WorkspaceExtensions::selectGitHubIdentity()
                 (void)scheduler->post({[weak, account] {
                     const auto self = weak.lock();
                     const auto credential = account.lock();
-                    if (self && credential) self->githubAccount_->invalidate(credential);
+                    if (self && credential) self->githubAccount_->verifyRejection(credential);
                 }, {}});
             });
     } else {

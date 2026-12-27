@@ -16,11 +16,17 @@ struct AccountCredential {
 };
 
 enum class AccountRequest { DeviceCode, AccessToken, User, Avatar };
-using AccountTransport = std::function<Result<QByteArray>(AccountRequest, const QByteArray&,
-                                                           const std::function<bool()>&)>;
+/** @brief HTTP 拒绝与连接失败分开传递，只有身份接口的 401 能证实凭据失效。 */
+struct AccountReply {
+    QByteArray body;
+    int status = 200;
+};
+using AccountResult = Result<AccountReply>;
+using AccountTransport = std::function<AccountResult(AccountRequest, const QByteArray&,
+                                                     const std::function<bool()>&)>;
 #ifdef Q_OS_WIN
-Result<QByteArray> sendAccountHttp(AccountRequest kind, const QUrl& url, const QByteArray& data,
-                                   const std::function<bool()>& stop);
+AccountResult sendAccountHttp(AccountRequest kind, const QUrl& url, const QByteArray& data,
+                              const std::function<bool()>& stop);
 #endif
 
 // All state transitions occur on the owner thread. Workers only receive immutable request data.
@@ -36,13 +42,15 @@ public:
     Result<void> confirm();
     void cancel();
     Result<void> disconnect();
-    void invalidate(const std::shared_ptr<const AccountCredential>& rejected);
+    /** @brief 发布查询被拒后，在当前登录上合并身份复核，不直接删除凭据。 */
+    void verifyRejection(const std::shared_ptr<const AccountCredential>& rejected);
 
 private:
     struct Attempt;
     struct Identity;
     void send(AccountRequest request, QByteArray data);
-    void receive(AccountRequest request, Result<QByteArray> response, QByteArray data);
+    void receive(AccountRequest request, AccountResult response, QByteArray data);
+    Result<void> removeLogin(bool revoked);
     void fetchAvatar(const std::shared_ptr<Identity>& identity);
     void poll();
     void schedulePoll();
