@@ -1,5 +1,11 @@
 # Workspace Extensions
 
+## 2.2.3
+
+- Recheck GitHub sign-in when a release request returns 401. A delayed reply from an older window can no longer delete a newer saved login.
+- Keep the account during network outages, rate limits and avatar failures. Retry temporary failures during device authorization within the time limit.
+- Keep the current account when switching is cancelled. If Windows cannot save the newly confirmed account, allow another confirmation attempt.
+
 ## 2.2.2
 
 - Review the effect of each update, including loaded versions that will change only after restart. Fix a misleading missing-package warning after reinstalling a different version with settings retained.

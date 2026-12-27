@@ -28,6 +28,8 @@ The workbench provides the public GitHub OAuth Client ID from its distribution c
 
 With account selection, the user chooses a GitHub account and completes device authorization in their browser. The service verifies the returned identity before presenting it for confirmation. The confirmed credential replaces the current connection after it is saved. The public avatar downloads separately from the GitHub avatar CDN.
 
+The credential is shared by windows using the same GitHub OAuth Client ID under one Windows user. A rejected metadata request triggers one verification against the authenticated user endpoint. Only a confirmed rejection of the same saved credential clears it. Network failures and rate limits leave the login intact. A delayed response in an old window cannot delete a newer saved login. See [connection and recovery](docs/github-connection.md).
+
 Verify browser authorization and platform update checks with the intended host distribution before publishing.
 
 ## Update execution
@@ -50,7 +52,7 @@ GitHub release and avatar workers use asynchronous WinHTTP requests. On cancella
 
 ## GitHub Release
 
-Use a tag matching the plugin version in `CMakeLists.txt`, such as `v2.2.2`. Attach `plugin_runtime_workspace_extensions.pluginpkg` and `plugin-release.json` from `build/msvc-release/bin/system/packages/` before publishing an immutable Release. The generated manifest records the exact archive digest and the installed Workbench SDK version and bundle contract. Keep both filenames as generated.
+Use a tag matching the plugin version in `CMakeLists.txt`, such as `v2.2.3`. Attach `plugin_runtime_workspace_extensions.pluginpkg` and `plugin-release.json` from `build/msvc-release/bin/system/packages/` before publishing an immutable Release. The generated manifest records the exact archive digest and the installed Workbench SDK version and bundle contract. Keep both filenames as generated.
 
 If you cannot upload from the build machine, run **Stage release assets** on `main` with the `plugin-release-assets` artifact ID and the ID of a draft targeting the same commit. The shared [Loom upload workflow](https://github.com/03PIE-Eve/Loom/blob/sdk-v2.0.0/.github/workflows/stage-release.yml) checks both attachments without granting write access to package builds. It leaves publication to the release owner.
 

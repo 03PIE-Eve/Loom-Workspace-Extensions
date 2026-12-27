@@ -20,7 +20,7 @@
 namespace plugin_runtime::github {
 namespace {
 using State = workbench::GitHubAccountStatus::State;
-using BytesResult = Result<QByteArray>;
+using StoredAccount = Result<std::shared_ptr<const AccountCredential>>;
 constexpr int maxAvatarBytes = 256 * 1024;
 
 ErrorInfo failure(const char* key, ErrorCode code = ErrorCode::ConfigIo)
@@ -59,7 +59,29 @@ std::wstring credentialTarget(const QString& clientId)
     return (QStringLiteral("org.pluginruntime.workspace.extensions/github.com/") + clientId).toStdWString();
 }
 
-using StoredAccount = Result<std::shared_ptr<const AccountCredential>>;
+/** @brief 序列化相同客户端的凭据写入和核对删除，锁内不进行网络操作。 */
+class CredentialLock {
+public:
+    explicit CredentialLock(const QString& clientId)
+    {
+        const auto name = (QStringLiteral("Local\\PluginRuntime.GitHub.") + clientId.toLower()).toStdWString();
+        handle_ = CreateMutexW(nullptr, FALSE, name.c_str());
+        if (!handle_) return;
+        const auto result = WaitForSingleObject(handle_, 1000);
+        acquired_ = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+    }
+    CredentialLock(const CredentialLock&) = delete;
+    CredentialLock& operator=(const CredentialLock&) = delete;
+    ~CredentialLock()
+    {
+        if (acquired_) ReleaseMutex(handle_);
+        if (handle_) CloseHandle(handle_);
+    }
+    explicit operator bool() const { return acquired_; }
+private:
+    HANDLE handle_ = nullptr;
+    bool acquired_ = false;
+};
 
 StoredAccount readCredential(const QString& clientId)
 {
@@ -93,19 +115,26 @@ Result<void> writeCredential(const QString& clientId, const AccountCredential& c
     record.CredentialBlobSize = static_cast<DWORD>(bytes.size());
     record.CredentialBlob = reinterpret_cast<LPBYTE>(bytes.data());
     record.Persist = CRED_PERSIST_LOCAL_MACHINE;
-    if (!CredWriteW(&record, 0)) return Result<void>::failure(failure("github.accountCredentialWriteFailed"));
+    const CredentialLock lock(clientId);
+    if (!lock || !CredWriteW(&record, 0)) return Result<void>::failure(failure("github.accountCredentialWriteFailed"));
     return Result<void>::success();
 }
 
-Result<void> deleteCredential(const QString& clientId)
+/** @brief 返回另一窗口后来保存的身份。只有本次看到的凭据才允许删除。 */
+StoredAccount deleteCredential(const QString& clientId, const AccountCredential& expected)
 {
+    const CredentialLock lock(clientId);
+    if (!lock) return StoredAccount::failure(failure("github.accountCredentialDeleteFailed"));
+    auto current = readCredential(clientId);
+    if (!current.hasValue() || !current.value() ||
+        current.value()->id != expected.id || current.value()->token != expected.token) return current;
     const auto target = credentialTarget(clientId);
     if (CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0) || GetLastError() == ERROR_NOT_FOUND)
-        return Result<void>::success();
-    return Result<void>::failure(failure("github.accountCredentialDeleteFailed"));
+        return StoredAccount::success({});
+    return StoredAccount::failure(failure("github.accountCredentialDeleteFailed"));
 }
 
-BytesResult request(AccountRequest kind, const QByteArray& data, const std::function<bool()>& stop)
+AccountResult request(AccountRequest kind, const QByteArray& data, const std::function<bool()>& stop)
 {
     QUrl url;
     switch (kind) {
@@ -120,19 +149,19 @@ BytesResult request(AccountRequest kind, const QByteArray& data, const std::func
 }
 #else
 Result<void> writeCredential(const QString&, const AccountCredential&) { return Result<void>::failure(failure("github.accountUnavailable")); }
-Result<void> deleteCredential(const QString&) { return Result<void>::failure(failure("github.accountUnavailable")); }
-BytesResult request(AccountRequest, const QByteArray&, const std::function<bool()>&)
+StoredAccount deleteCredential(const QString&, const AccountCredential&) { return StoredAccount::failure(failure("github.accountUnavailable")); }
+AccountResult request(AccountRequest, const QByteArray&, const std::function<bool()>&)
 {
-    return BytesResult::failure(failure("github.accountUnavailable"));
+    return AccountResult::failure(failure("github.accountUnavailable"));
 }
 #endif
 }
 
 #ifdef Q_OS_WIN
-BytesResult sendAccountHttp(AccountRequest kind, const QUrl& url, const QByteArray& data, const std::function<bool()>& stop)
+AccountResult sendAccountHttp(AccountRequest kind, const QUrl& url, const QByteArray& data, const std::function<bool()>& stop)
 {
     const auto transportError = [](DWORD error) {
-        return BytesResult::failure(error == ERROR_CANCELLED ? cancelled() : failure("github.accountRequestFailed"));
+        return AccountResult::failure(error == ERROR_CANCELLED ? cancelled() : failure("github.accountRequestFailed"));
     };
     const bool isUser = kind == AccountRequest::User;
     const bool isAvatar = kind == AccountRequest::Avatar;
@@ -154,7 +183,8 @@ BytesResult sendAccountHttp(AccountRequest kind, const QUrl& url, const QByteArr
     if (!WinHttpQueryHeaders(exchange.handle(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX))
         return transportError(GetLastError());
-    if (status != 200 && (!isForm || status != 400)) return BytesResult::failure(failure("github.accountRequestFailed"));
+    if (status != 200 && (!isForm || status != 400))
+        return AccountResult::success({{}, static_cast<int>(status)});
 
     QByteArray bytes;
     const auto maxBytes = isAvatar ? maxAvatarBytes : 64 * 1024;
@@ -163,18 +193,19 @@ BytesResult sendAccountHttp(AccountRequest kind, const QUrl& url, const QByteArr
         DWORD size = 0;
         error = exchange.read(size, maxBytes - bytes.size() + 1);
         if (error != ERROR_SUCCESS) return transportError(error);
-        if (size == 0) return BytesResult::success(std::move(bytes));
+        if (size == 0) return AccountResult::success({std::move(bytes), static_cast<int>(status)});
         if (static_cast<int>(size) > maxBytes - bytes.size())
-            return BytesResult::failure(failure("github.accountResponseInvalid"));
+            return AccountResult::failure(failure("github.accountResponseInvalid"));
         bytes.append(exchange.data(), static_cast<int>(size));
     }
-    return BytesResult::failure(failure("github.accountRequestFailed"));
+    return AccountResult::failure(failure("github.accountRequestFailed"));
 }
 #endif
 
 struct Account::Identity {
     std::shared_ptr<const AccountCredential> credential;
     QByteArray avatar;
+    bool checking = false;
 };
 
 struct Account::Attempt {
@@ -184,6 +215,8 @@ struct Account::Attempt {
     const bool requireConfirmation;
     QString userCode;
     QByteArray deviceCode;
+    QByteArray accessToken;
+    int retries = 0;
     QDeadlineTimer deadline;
     int interval = 0;
     std::shared_ptr<Identity> candidate;
@@ -224,7 +257,7 @@ Account::~Account()
 workbench::GitHubAccountStatus Account::status() const
 {
     if (clientId_.isEmpty()) return {};
-    if (attempt_) return {State::Authorizing, active_ ? active_->credential->login : QString{}, attempt_->userCode, {}};
+    if (attempt_) return {State::Authorizing, active_ ? active_->credential->login : QString{}, attempt_->userCode, error_};
     if (active_) return {State::Connected, active_->credential->login, {}, error_};
     return {State::Disconnected, {}, {}, error_};
 }
@@ -265,7 +298,9 @@ Result<void> Account::confirm()
     const auto& candidate = attempt_->candidate;
     auto stored = writeCredential(clientId_, *candidate->credential);
     if (!stored.hasValue()) {
-        fail(stored.error());
+        // 写入失败时保留待确认账号，用户可以直接重试，旧登录仍然有效。
+        error_ = QString::fromStdString(stored.error().message);
+        notify();
         return stored;
     }
     active_ = std::move(attempt_->candidate);
@@ -279,6 +314,7 @@ void Account::cancel()
 {
     if (!attempt_) return;
     clearAttempt();
+    error_.clear();
     notify();
 }
 
@@ -286,24 +322,49 @@ Result<void> Account::disconnect()
 {
     if (clientId_.isEmpty()) return Result<void>::failure(failure("github.accountUnavailable"));
     clearAttempt();
-    auto removed = deleteCredential(clientId_);
-    if (removed.hasValue()) {
-        active_.reset();
-        error_.clear();
-    } else {
-        error_ = QString::fromStdString(removed.error().message);
-    }
-    notify();
-    return removed;
+    return removeLogin(false);
 }
 
-void Account::invalidate(const std::shared_ptr<const AccountCredential>& rejected)
+/** @brief 在拥有者线程切换凭据和头像，不能在凭据互斥区内调用观察者。 */
+Result<void> Account::removeLogin(bool revoked)
 {
-    if (!active_ || active_->credential != rejected) return;
-    const auto removed = deleteCredential(clientId_);
-    active_.reset();
-    error_ = removed.hasValue() ? workspaceText("github.accountRevoked") : QString::fromStdString(removed.error().message);
+    auto removed = active_ ? deleteCredential(clientId_, *active_->credential) : StoredAccount::success({});
+    if (!removed.hasValue()) {
+        if (revoked) active_.reset();
+        error_ = QString::fromStdString(removed.error().message);
+    } else if (removed.value()) {
+        active_ = std::make_shared<Identity>(Identity{removed.value(), {}});
+        error_ = workspaceText("github.accountChanged");
+        fetchAvatar(active_);
+    } else {
+        active_.reset();
+        error_ = revoked ? workspaceText("github.accountRevoked") : QString{};
+    }
     notify();
+    return removed.hasValue() ? Result<void>::success() : Result<void>::failure(removed.error());
+}
+
+void Account::verifyRejection(const std::shared_ptr<const AccountCredential>& rejected)
+{
+    if (!active_ || active_->credential != rejected || active_->checking) return;
+    active_->checking = true;
+    worker_.start(QRunnable::create([this, waiting = std::weak_ptr<Identity>(active_), token = rejected->token] {
+        const auto stopped = [&waiting] { return waiting.expired(); };
+        if (stopped()) return;
+        const auto reply = transport_(AccountRequest::User, token, stopped);
+        if (stopped()) return;
+        const auto status = reply.hasValue() ? reply.value().status : 0;
+        QMetaObject::invokeMethod(this, [this, waiting, status] {
+            if (!active_ || waiting.lock() != active_) return;
+            active_->checking = false;
+            if (status == 401) {
+                (void)removeLogin(true);
+            } else if (!attempt_) {
+                error_ = status == 200 ? QString{} : workspaceText("github.accountCheckFailed");
+                notify();
+            }
+        }, Qt::QueuedConnection);
+    }));
 }
 
 void Account::send(AccountRequest request, QByteArray data)
@@ -325,8 +386,9 @@ void Account::fetchAvatar(const std::shared_ptr<Identity>& identity)
         const auto stopped = [&waiting] { return waiting.expired(); };
         if (stopped()) return;
         auto reply = transport_(AccountRequest::Avatar, QByteArray::number(id), stopped);
-        if (!reply.hasValue() || reply.value().isEmpty() || reply.value().size() > maxAvatarBytes || stopped()) return;
-        QMetaObject::invokeMethod(this, [this, waiting, avatar = std::move(reply).value()]() mutable {
+        if (!reply.hasValue() || reply.value().status != 200 || reply.value().body.isEmpty() ||
+            reply.value().body.size() > maxAvatarBytes || stopped()) return;
+        QMetaObject::invokeMethod(this, [this, waiting, avatar = std::move(reply).value().body]() mutable {
             if (const auto current = waiting.lock()) {
                 current->avatar = std::move(avatar);
                 notify();
@@ -335,10 +397,27 @@ void Account::fetchAvatar(const std::shared_ptr<Identity>& identity)
     }));
 }
 
-void Account::receive(AccountRequest request, Result<QByteArray> response, QByteArray data)
+void Account::receive(AccountRequest request, AccountResult response, QByteArray data)
 {
+    const auto status = response.hasValue() ? response.value().status : 0;
+    const bool transient = response.hasValue() ? status == 408 || status >= 500
+                                              : response.error().code == ErrorCode::ConfigIo;
+    if (transient && request != AccountRequest::DeviceCode && attempt_->retries < 2) {
+        ++attempt_->retries;
+        error_ = workspaceText("github.accountRetrying");
+        schedulePoll();
+        notify();
+        return;
+    }
     if (!response.hasValue()) return fail(response.error());
-    const auto document = QJsonDocument::fromJson(response.value());
+    if (status != 200 && !(status == 400 && request != AccountRequest::User))
+        return fail(failure("github.accountRequestFailed"));
+    attempt_->retries = 0;
+    if (!error_.isEmpty()) {
+        error_.clear();
+        notify();
+    }
+    const auto document = QJsonDocument::fromJson(response.value().body);
     if (!document.isObject()) return fail(failure("github.accountResponseInvalid"));
     const auto json = document.object();
     const auto remoteError = json.value("error").toString();
@@ -373,7 +452,12 @@ void Account::receive(AccountRequest request, Result<QByteArray> response, QByte
             if (!validToken(token) || json.value("token_type").toString().compare(QLatin1String("bearer"), Qt::CaseInsensitive) != 0 ||
                 (!scope.isUndefined() && (!scope.isString() || !scope.toString().isEmpty())))
                 return fail(failure("github.accountResponseInvalid"));
-            send(AccountRequest::User, std::move(token));
+            // 授权码交换成功后只能重试用户身份查询，不能再次交换同一授权码。
+            attempt_->accessToken = std::move(token);
+            attempt_->userCode.clear();
+            attempt_->deviceCode.clear();
+            send(AccountRequest::User, attempt_->accessToken);
+            notify();
             return;
         }
     }
@@ -385,9 +469,8 @@ void Account::receive(AccountRequest request, Result<QByteArray> response, QByte
         auto credential = std::make_shared<const AccountCredential>(AccountCredential{static_cast<qint64>(id), login, std::move(data)});
         attempt_->candidate = std::make_shared<Identity>(Identity{std::move(credential), {}});
         fetchAvatar(attempt_->candidate);
+        attempt_->accessToken.clear();
         if (attempt_->requireConfirmation) {
-            attempt_->userCode.clear();
-            attempt_->deviceCode.clear();
             notify();
         } else {
             (void)confirm();
@@ -400,6 +483,7 @@ void Account::receive(AccountRequest request, Result<QByteArray> response, QByte
 void Account::poll()
 {
     if (attempt_->deadline.hasExpired()) return fail(failure("github.accountExpired"));
+    if (!attempt_->accessToken.isEmpty()) return send(AccountRequest::User, attempt_->accessToken);
     send(AccountRequest::AccessToken, "client_id=" + QUrl::toPercentEncoding(clientId_) +
         "&device_code=" + attempt_->deviceCode + "&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code");
 }
